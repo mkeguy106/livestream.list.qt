@@ -16,7 +16,7 @@ from ...chat.models import ChatEmote
 logger = logging.getLogger(__name__)
 
 MAX_SUGGESTIONS = 15
-MIN_TRIGGER_LENGTH = 2  # Minimum chars after ':' to start suggesting
+MIN_TRIGGER_LENGTH = 1  # Minimum chars after ':' to start suggesting
 
 
 class EmoteCompleter(QWidget):
@@ -40,9 +40,11 @@ class EmoteCompleter(QWidget):
         self._connect_signals()
 
     def _setup_ui(self) -> None:
-        """Set up the completer dropdown."""
-        self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        """Set up the completer dropdown as a child widget (not a window)."""
+        # No window flags - this is a child widget, not a separate window
         self.setFixedWidth(250)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.hide()
 
         from PySide6.QtWidgets import QVBoxLayout
 
@@ -50,6 +52,7 @@ class EmoteCompleter(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self._list = QListWidget()
+        self._list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._list.setMaximumHeight(300)
         self._list.setStyleSheet("""
             QListWidget {
@@ -71,7 +74,7 @@ class EmoteCompleter(QWidget):
                 background-color: #1f2b4d;
             }
         """)
-        self._list.itemActivated.connect(self._on_item_activated)
+        self._list.itemClicked.connect(self._on_item_activated)
         layout.addWidget(self._list)
 
     def _connect_signals(self) -> None:
@@ -147,27 +150,43 @@ class EmoteCompleter(QWidget):
         self._list.clear()
         partial_lower = partial.lower()
 
+        # Collect ALL matches first
         matches: list[tuple[str, ChatEmote]] = []
         for name, emote in self._emote_map.items():
             if partial_lower in name.lower():
                 matches.append((name, emote))
-                if len(matches) >= MAX_SUGGESTIONS:
-                    break
 
         if not matches:
             self._dismiss()
             return
 
-        # Sort: prefix matches first, then alphabetical
+        # Sort: prefix matches first, then by length (shorter first), then alphabetical
         matches.sort(
             key=lambda x: (
                 not x[0].lower().startswith(partial_lower),
+                len(x[0]),  # Shorter names first
                 x[0].lower(),
             )
         )
 
+        # Take top MAX_SUGGESTIONS after sorting
+        matches = matches[:MAX_SUGGESTIONS]
+
         for name, emote in matches:
-            item = QListWidgetItem(name)
+            # Format provider label
+            provider_labels = {
+                "twitch": "Twitch",
+                "kick": "Kick",
+                "7tv": "7TV",
+                "bttv": "BTTV",
+                "ffz": "FFZ",
+            }
+            provider_label = provider_labels.get(emote.provider, emote.provider.upper())
+
+            # Display name with provider suffix
+            item = QListWidgetItem(f"{name}  [{provider_label}]")
+            # Store original name for completion
+            item.setData(Qt.ItemDataRole.UserRole, name)
 
             # Try to set icon from cache
             cache_key = f"emote:{emote.provider}:{emote.id}"
@@ -175,8 +194,6 @@ class EmoteCompleter(QWidget):
             if pixmap and not pixmap.isNull():
                 item.setIcon(QIcon(pixmap))
 
-            # Show provider as tooltip
-            item.setToolTip(f"[{emote.provider.upper()}] {name}")
             self._list.addItem(item)
 
         # Select first item
@@ -188,26 +205,30 @@ class EmoteCompleter(QWidget):
 
     def _on_item_activated(self, item: QListWidgetItem) -> None:
         """Handle emote selection from the list."""
-        emote_name = item.text()
+        # Get original emote name (stored in UserRole, fallback to text)
+        emote_name = item.data(Qt.ItemDataRole.UserRole) or item.text()
         if self._trigger_pos >= 0:
             cursor_pos = self._input.cursorPosition()
+            trigger_pos = self._trigger_pos  # Save before setText triggers textChanged
             # Replace from ':' to cursor with the emote name + space
             text = self._input.text()
-            new_text = text[: self._trigger_pos] + emote_name + " " + text[cursor_pos:]
+            new_text = text[:trigger_pos] + emote_name + " " + text[cursor_pos:]
             self._input.setText(new_text)
-            self._input.setCursorPosition(self._trigger_pos + len(emote_name) + 1)
+            self._input.setCursorPosition(trigger_pos + len(emote_name) + 1)
 
         self._dismiss()
 
     def _position_popup(self) -> None:
         """Position the popup above the input widget."""
-        from PySide6.QtCore import QPoint
-
-        global_pos = self._input.mapToGlobal(QPoint(0, 0))
-        # Show above the input
+        # Calculate height based on items
         height = min(self._list.count() * 28 + 8, 300)
         self.setFixedHeight(height)
-        self.move(global_pos.x(), global_pos.y() - height - 4)
+
+        # Position above the input, within the parent widget
+        if self.parent():
+            input_pos = self._input.mapTo(self.parent(), self._input.rect().topLeft())
+            self.move(input_pos.x(), input_pos.y() - height - 4)
+            self.raise_()  # Bring to front
 
     def _dismiss(self) -> None:
         """Hide the completer."""
