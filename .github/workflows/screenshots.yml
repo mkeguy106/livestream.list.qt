@@ -4,8 +4,12 @@ on:
   workflow_dispatch:
   workflow_call:
 
+# The job token only reads. The push at the end uses SCREENSHOTS_PAT, which can
+# write to the protected main branch, so that token is handed to the final step
+# alone and never stored in .git/config: the steps in between install
+# unpinned packages from PyPI and run them.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   update-screenshots:
@@ -16,8 +20,8 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: main
-          token: ${{ secrets.SCREENSHOTS_PAT }}
-          persist-credentials: true  # Required for git push
+          fetch-depth: 0  # tags, for the commit message below
+          persist-credentials: false
 
       - name: Set up Python 3.10
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -40,8 +44,16 @@ jobs:
         run: python scripts/capture_screenshots.py
 
       - name: Commit updated screenshots
+        env:
+          SCREENSHOTS_PAT: ${{ secrets.SCREENSHOTS_PAT }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add docs/screenshots/
-          git diff --cached --quiet || (git commit -m "Update screenshots for $(git describe --tags --abbrev=0)" && git push)
+          if git diff --cached --quiet; then
+            echo "Screenshots unchanged; nothing to commit."
+            exit 0
+          fi
+          version="$(git describe --tags --abbrev=0 2>/dev/null || echo "the current build")"
+          git commit -m "Update screenshots for ${version}"
+          git push "https://x-access-token:${SCREENSHOTS_PAT}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
