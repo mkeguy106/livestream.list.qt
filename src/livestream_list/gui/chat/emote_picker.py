@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from ...chat.emotes.cache import DOWNLOAD_PRIORITY_HIGH, DOWNLOAD_PRIORITY_LOW, EmoteCache
 from ...chat.models import ChatEmote
+from ..safe_text import plain_tooltip
 from ..theme import get_theme
 
 logger = logging.getLogger(__name__)
@@ -370,14 +371,16 @@ class EmotePickerWidget(QWidget):
         btn.setFixedSize(EMOTE_BUTTON_SIZE, EMOTE_BUTTON_SIZE)
         btn.setStyleSheet(self._btn_style)
 
+        # Kick emote names are parsed straight out of chat text, so a stranger
+        # chooses them: never hand one to a tooltip as markup.
         if locked:
-            btn.setToolTip(f"{emote.name}\nSubscribe to use")
+            btn.setToolTip(plain_tooltip(f"{emote.name}\nSubscribe to use"))
             btn.setEnabled(False)
             opacity = QGraphicsOpacityEffect(btn)
             opacity.setOpacity(0.35)
             btn.setGraphicsEffect(opacity)
         else:
-            btn.setToolTip(emote.name)
+            btn.setToolTip(plain_tooltip(emote.name))
 
         pixmap = self._get_emote_pixmap(emote, scale)
         if pixmap:

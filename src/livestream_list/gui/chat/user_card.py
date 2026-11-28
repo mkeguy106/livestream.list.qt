@@ -3,7 +3,6 @@
 import json
 import logging
 import re
-import webbrowser
 
 import aiohttp
 from PySide6.QtCore import QPoint, QSize, Qt, Signal
@@ -23,6 +22,8 @@ from ...chat.emotes.cache import EmoteCache
 from ...chat.models import ChatUser
 from ...core.models import StreamPlatform
 from ...core.settings import BuiltinChatSettings
+from ...core.urls import open_url
+from ..safe_text import plain_tooltip, set_plain_text
 from ..theme import get_theme
 
 logger = logging.getLogger(__name__)
@@ -348,6 +349,18 @@ class UserCardFetchWorker:
             return None
 
 
+def _plain_label(text: str = "") -> QLabel:
+    """Create a label that shows its text as written, never as markup.
+
+    Everything on the card comes from a stranger's profile or from chat, and
+    a QLabel left on AutoText renders such text as HTML: an ``<img src>`` in a
+    bio makes Qt open and read a local file on the GUI thread.
+    """
+    label = QLabel()
+    set_plain_text(label, text)
+    return label
+
+
 class UserCardPopup(QFrame):
     """Popup showing user info when clicking a username in chat."""
 
@@ -408,7 +421,7 @@ class UserCardPopup(QFrame):
         header_layout.setSpacing(6)
 
         user_color = user.color or theme.text_primary
-        name_label = QLabel(user.display_name)
+        name_label = _plain_label(user.display_name)
         name_font = QFont()
         name_font.setBold(True)
         name_font.setPointSize(13)
@@ -421,7 +434,7 @@ class UserCardPopup(QFrame):
         # Nickname indicator
         nickname = settings.user_nicknames.get(user_key, "")
         if nickname:
-            nick_label = QLabel(f'("{nickname}")')
+            nick_label = _plain_label(f'("{nickname}")')
             nick_label.setStyleSheet(
                 f"color: {theme.text_muted}; font-style: italic;"
                 " background: transparent; border: none;"
@@ -438,7 +451,7 @@ class UserCardPopup(QFrame):
             StreamPlatform.KICK: "Kick",
             StreamPlatform.CHATURBATE: "Chaturbate",
         }
-        self._platform_label = QLabel(platform_names.get(user.platform, ""))
+        self._platform_label = _plain_label(platform_names.get(user.platform, ""))
         self._platform_label.setStyleSheet(
             f"color: {theme.text_muted}; font-size: 11px; background: transparent; border: none;"
         )
@@ -449,7 +462,7 @@ class UserCardPopup(QFrame):
 
         # @username (login name if different from display name)
         if user.name.lower() != user.display_name.lower():
-            login_label = QLabel(f"@{user.name}")
+            login_label = _plain_label(f"@{user.name}")
             login_label.setStyleSheet(
                 f"color: {theme.text_muted}; font-size: 11px;"
                 " background: transparent; border: none;"
@@ -469,7 +482,7 @@ class UserCardPopup(QFrame):
                 badge_label = QLabel()
                 badge_label.setFixedSize(18, 18)
                 badge_label.setStyleSheet("background: transparent; border: none;")
-                badge_label.setToolTip(badge.title or badge.name)
+                badge_label.setToolTip(plain_tooltip(badge.title or badge.name))
                 if image_store and badge.image_set:
                     image_set = badge.image_set.bind(image_store)
                     badge.image_set = image_set
@@ -494,7 +507,7 @@ class UserCardPopup(QFrame):
             layout.addLayout(badges_layout)
 
         # Pronouns (loaded async, initially hidden)
-        self._pronouns_label = QLabel()
+        self._pronouns_label = _plain_label()
         self._pronouns_label.setStyleSheet(
             f"color: {theme.text_muted}; font-size: 11px; background: transparent; border: none;"
         )
@@ -516,7 +529,7 @@ class UserCardPopup(QFrame):
         )
 
         # Bio/description (Twitch only, loaded async)
-        self._bio_label = QLabel()
+        self._bio_label = _plain_label()
         self._bio_label.setStyleSheet(
             f"color: {theme.text_muted}; font-size: 11px; font-style: italic;"
             " background: transparent; border: none;"
@@ -534,7 +547,7 @@ class UserCardPopup(QFrame):
                 if user.platform == StreamPlatform.YOUTUBE
                 else "Account created: Loading..."
             )
-            self._created_label = QLabel(loading_text)
+            self._created_label = _plain_label(loading_text)
             self._created_label.setStyleSheet(info_style)
             self._created_label.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse
@@ -545,7 +558,7 @@ class UserCardPopup(QFrame):
             self._created_label = None  # type: ignore[assignment]
 
         # Followers / subscribers (Twitch and YouTube, loaded async)
-        self._followers_label = QLabel()
+        self._followers_label = _plain_label()
         self._followers_label.setStyleSheet(info_style)
         self._followers_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._text_labels.append(self._followers_label)
@@ -553,7 +566,7 @@ class UserCardPopup(QFrame):
         layout.addWidget(self._followers_label)
 
         # Country (YouTube only, loaded async)
-        self._country_label = QLabel()
+        self._country_label = _plain_label()
         self._country_label.setStyleSheet(info_style)
         self._country_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._text_labels.append(self._country_label)
@@ -561,7 +574,7 @@ class UserCardPopup(QFrame):
         layout.addWidget(self._country_label)
 
         # Follow age (Twitch only, loaded async)
-        self._follow_age_label = QLabel()
+        self._follow_age_label = _plain_label()
         self._follow_age_label.setStyleSheet(info_style)
         self._follow_age_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._text_labels.append(self._follow_age_label)
@@ -569,7 +582,7 @@ class UserCardPopup(QFrame):
         layout.addWidget(self._follow_age_label)
 
         # Session message count
-        count_label = QLabel(f"Session messages: {message_count}")
+        count_label = _plain_label(f"Session messages: {message_count}")
         count_label.setStyleSheet(info_style)
         count_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._text_labels.append(count_label)
@@ -578,7 +591,7 @@ class UserCardPopup(QFrame):
         # Note
         note = settings.user_notes.get(user_key, "")
         if note:
-            note_label = QLabel(f'Note: "{note}"')
+            note_label = _plain_label(f'Note: "{note}"')
             note_label.setStyleSheet(
                 f"color: {theme.text_muted}; font-size: 11px; font-style: italic;"
                 " background: transparent; border: none;"
@@ -622,7 +635,7 @@ class UserCardPopup(QFrame):
     def update_pronouns(self, text: str) -> None:
         """Update the pronouns label after async fetch."""
         if text:
-            self._pronouns_label.setText(f"Pronouns: {text}")
+            set_plain_text(self._pronouns_label, f"Pronouns: {text}")
             self._pronouns_label.show()
             self.adjustSize()
 
@@ -635,7 +648,7 @@ class UserCardPopup(QFrame):
         if self._created_label and created_at_str:
             # YouTube returns pre-formatted "Joined Mar 5, 2021"
             if created_at_str.startswith("Joined"):
-                self._created_label.setText(created_at_str)
+                set_plain_text(self._created_label, created_at_str)
             else:
                 # Parse ISO format from Twitch
                 try:
@@ -645,7 +658,7 @@ class UserCardPopup(QFrame):
                     formatted = dt.astimezone().strftime("%B %d, %Y")
                     self._created_label.setText(f"Account created: {formatted}")
                 except Exception:
-                    self._created_label.setText(f"Account created: {created_at_str}")
+                    set_plain_text(self._created_label, f"Account created: {created_at_str}")
         elif self._created_label:
             self._created_label.setText("Account created: Unknown")
 
@@ -654,7 +667,7 @@ class UserCardPopup(QFrame):
         if description:
             # Truncate long bios
             text = description if len(description) <= 120 else description[:117] + "..."
-            self._bio_label.setText(f'"{text}"')
+            set_plain_text(self._bio_label, f'"{text}"')
             self._bio_label.show()
             self.adjustSize()
 
@@ -674,14 +687,14 @@ class UserCardPopup(QFrame):
     def update_subscribers(self, text: str) -> None:
         """Update the followers label with YouTube subscriber count text."""
         if text:
-            self._followers_label.setText(f"Subscribers: {text}")
+            set_plain_text(self._followers_label, f"Subscribers: {text}")
             self._followers_label.show()
             self.adjustSize()
 
     def update_country(self, text: str) -> None:
         """Update the country label (YouTube)."""
         if text:
-            self._country_label.setText(f"Country: {text}")
+            set_plain_text(self._country_label, f"Country: {text}")
             self._country_label.show()
             self.adjustSize()
 
@@ -756,11 +769,9 @@ class UserCardPopup(QFrame):
         """Open the user's channel in browser."""
         url_template = CHANNEL_URLS.get(self._user.platform)
         if url_template:
-            url = url_template.format(name=self._user.name, id=self._user.id)
-            try:
-                webbrowser.open(url)
-            except Exception as e:
-                logger.error(f"Failed to open channel URL: {e}")
+            # open_url launches the browser off the GUI thread; webbrowser.open
+            # blocks for seconds while it waits on the launched process.
+            open_url(url_template.format(name=self._user.name, id=self._user.id))
         self.hide()
 
     def _get_selected_text(self) -> str:

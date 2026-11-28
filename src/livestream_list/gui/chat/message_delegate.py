@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from ...chat.emotes.cache import EmoteCache
 from ...chat.models import ChatBadge, ChatEmote, ChatMessage
 from ...core.settings import BuiltinChatSettings
+from ..safe_text import plain_tooltip
 from ..theme import get_theme
 from .message_model import MessageRole
 
@@ -1391,7 +1392,9 @@ class ChatMessageDelegate(QStyledItemDelegate):
                 "ffz": "FFZ",
             }
             provider = provider_names.get(emote.provider, emote.provider)
-            QToolTip.showText(event.globalPos(), f"{emote.name}\n({provider})")
+            # A Kick emote's name is whatever the chatter typed inside
+            # [emote:id:name], so it must not reach the tooltip as markup.
+            QToolTip.showText(event.globalPos(), plain_tooltip(f"{emote.name}\n({provider})"))
         else:
             QToolTip.hideText()
         return True

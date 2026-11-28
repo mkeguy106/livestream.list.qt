@@ -36,6 +36,7 @@ from ...chat.models import HypeTrainEvent, ModerationEvent
 from ...core.models import Livestream, StreamPlatform
 from ...core.settings import Settings
 from ..kwin_placement import PLACEMENT_ROLE_CHAT, KWinPlacement, Rect
+from ..safe_text import set_plain_text
 from ..theme import contrasting_text_color, get_theme
 from ..window_utils import (
     apply_always_on_top,
@@ -178,8 +179,10 @@ class _TabButton(QWidget):
             icon_label.setStyleSheet("background: transparent;")
             layout.addWidget(icon_label)
 
-        # Text label
-        self._label = QLabel(text)
+        # Text label. The title is a channel or whisper partner's display
+        # name, so it is shown as written rather than parsed as rich text.
+        self._label = QLabel()
+        set_plain_text(self._label, text)
         theme = get_theme()
         self._label.setStyleSheet(f"color: {theme.text_secondary}; background: transparent;")
         layout.addWidget(self._label)
