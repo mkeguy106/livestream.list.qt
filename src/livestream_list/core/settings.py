@@ -1,20 +1,56 @@
 """Settings management for Livestream List."""
 
 import json
+import logging
 import os
+import re
+import shutil
 import tempfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from dataclasses import fields as dc_fields
+from datetime import datetime
 
 # Import ThemeMode here to avoid circular imports - it's defined in gui.theme
 # but we need a local definition for settings serialization
 from enum import Enum as _Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from appdirs import user_config_dir, user_data_dir  # type: ignore[import-untyped]
 
+from . import credential_store
 from .models import LaunchMethod, SortMode, StreamQuality, UIStyle
+
+logger = logging.getLogger(__name__)
+
+# Every secret that lives in the keyring: (keyring key, settings section, field).
+# The section name doubles as the platform key of ``keyring_ok`` in ``_to_dict``.
+_KEYRING_SECRETS: tuple[tuple[str, str, str], ...] = (
+    (credential_store.KEY_TWITCH_ACCESS_TOKEN, "twitch", "access_token"),
+    (credential_store.KEY_TWITCH_REFRESH_TOKEN, "twitch", "refresh_token"),
+    (credential_store.KEY_TWITCH_BROWSER_AUTH_TOKEN, "twitch", "browser_auth_token"),
+    (credential_store.KEY_TWITCH_CLIENT_SECRET, "twitch", "client_secret"),
+    (credential_store.KEY_YOUTUBE_COOKIES, "youtube", "cookies"),
+    (credential_store.KEY_KICK_ACCESS_TOKEN, "kick", "access_token"),
+    (credential_store.KEY_KICK_REFRESH_TOKEN, "kick", "refresh_token"),
+    (credential_store.KEY_KICK_CLIENT_SECRET, "kick", "client_secret"),
+)
+
+# What went wrong reading settings.json this session, oldest first. ``load()``
+# never raises, and the first load happens before file logging is configured,
+# so this is how startup code and the UI find out the file was set aside.
+LOAD_PROBLEMS: list[str] = []
+
+_HEX_COLOR_RE = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")
+
+
+def is_hex_color(value: object) -> bool:
+    """True for ``#rgb``, ``#rrggbb`` and ``#aarrggbb`` and nothing else.
+
+    Colours read from files end up interpolated into Qt stylesheets, so
+    anything that is not strictly a hex colour could carry extra rules.
+    """
+    return isinstance(value, str) and _HEX_COLOR_RE.fullmatch(value) is not None
 
 
 class ThemeMode(str, _Enum):
@@ -326,6 +362,92 @@ class ChannelIconSettings:
     show_browser: bool = True
 
 
+_E = TypeVar("_E", bound=_Enum)
+_MISMATCH: Any = object()
+
+
+def _as_dict(value: object) -> dict[str, Any]:
+    """``value`` if it is a dict, else an empty one (a section that is ``null`` or a list)."""
+    return value if isinstance(value, dict) else {}
+
+
+def _enum_or(enum_cls: type[_E], value: object, default: _E) -> _E:
+    """Convert a stored value to ``enum_cls``, or ``default`` when it is not a member.
+
+    A newer version may have written a member this version does not know.
+    """
+    try:
+        return enum_cls(value)
+    except (ValueError, TypeError, KeyError):
+        return default
+
+
+def _conform(default: Any, value: Any) -> Any:
+    """Return ``value`` if it is the kind of thing ``default`` is, else ``_MISMATCH``.
+
+    Lists and dicts come back as copies holding only their string entries:
+    every list field is ``list[str]`` and every dict field ``dict[str, str]``.
+    A ``None`` default marks an optional int (a window coordinate).
+    """
+    if isinstance(default, _Enum):
+        return value if isinstance(value, type(default)) else _MISMATCH
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else _MISMATCH
+    if isinstance(default, int) or default is None:
+        if value is None and default is None:
+            return value
+        return value if isinstance(value, int) and not isinstance(value, bool) else _MISMATCH
+    if isinstance(default, str):
+        return value if isinstance(value, str) else _MISMATCH
+    if isinstance(default, list):
+        if not isinstance(value, list):
+            return _MISMATCH
+        return [v for v in value if isinstance(v, str)]
+    if isinstance(default, dict):
+        if not isinstance(value, dict):
+            return _MISMATCH
+        return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str)}
+    return value
+
+
+def _repair_types(obj: Any, defaults: Any) -> None:
+    """Reset every field of ``obj`` holding the wrong type to its default, recursively."""
+    for f in dc_fields(obj):
+        default = getattr(defaults, f.name)
+        value = getattr(obj, f.name)
+        if is_dataclass(default):
+            if type(value) is type(default):
+                _repair_types(value, default)
+            else:
+                setattr(obj, f.name, default)
+            continue
+        fixed = _conform(default, value)
+        if fixed is _MISMATCH:
+            logger.warning("Ignoring invalid value for setting %r", f.name)
+            setattr(obj, f.name, default)
+        elif fixed is not value:
+            setattr(obj, f.name, fixed)
+
+
+def _set_aside_unreadable(path: Path) -> Path | None:
+    """Move a settings file that cannot be parsed out of the way, keeping its content.
+
+    Returns where it was kept, or None if it could be neither renamed nor copied.
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    kept = path.with_name(f"{path.name}.corrupt-{stamp}")
+    try:
+        os.replace(path, kept)
+        return kept
+    except OSError:
+        pass
+    try:
+        shutil.copy2(path, kept)
+        return kept
+    except OSError:
+        return None
+
+
 @dataclass
 class Settings:
     """Application settings."""
@@ -368,173 +490,121 @@ class Settings:
     performance: PerformanceSettings = field(default_factory=PerformanceSettings)
     logging: LoggingSettings = field(default_factory=LoggingSettings)
 
+    def __post_init__(self) -> None:
+        # Keyring keys this object has read from, or written to, the keyring.
+        # save() only deletes a keyring entry that is listed here: an empty
+        # secret in memory means "logged out" only if we once held the value.
+        # Without that, settings that failed to load (corrupt file, locked
+        # wallet) would erase every stored login on the next save.
+        self._keyring_secrets: set[str] = set()
+
     @classmethod
     def load(cls, path: Path | None = None) -> "Settings":
-        """Load settings from file."""
-        from .credential_store import (
-            KEY_KICK_ACCESS_TOKEN,
-            KEY_KICK_CLIENT_SECRET,
-            KEY_KICK_REFRESH_TOKEN,
-            KEY_TWITCH_ACCESS_TOKEN,
-            KEY_TWITCH_BROWSER_AUTH_TOKEN,
-            KEY_TWITCH_CLIENT_SECRET,
-            KEY_TWITCH_REFRESH_TOKEN,
-            KEY_YOUTUBE_COOKIES,
-            get_secret,
-            is_available,
-            store_secret,
-        )
+        """Load settings from file. Never raises.
 
+        A file that cannot be read or parsed is renamed to
+        ``settings.json.corrupt-<timestamp>`` and defaults are used instead;
+        stored logins are still read from the keyring.
+        """
         if path is None:
             path = get_config_dir() / "settings.json"
 
-        if not path.exists():
-            return cls()
-
+        settings = cls._read_file(path)
         try:
+            settings._overlay_keyring_secrets(path)
+        except Exception:
+            logger.error("Could not read stored logins from the keyring", exc_info=True)
+        return settings
+
+    @classmethod
+    def _read_file(cls, path: Path) -> "Settings":
+        """Parse ``path`` into a Settings object, or defaults when it is missing or bad."""
+        try:
+            if not path.exists():
+                return cls()
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            settings = cls._from_dict(data)
-        except (json.JSONDecodeError, KeyError, TypeError):
+            if not isinstance(data, dict):
+                raise TypeError(f"expected a JSON object, found {type(data).__name__}")
+            return cls._from_dict(data)
+        except Exception as e:
+            kept = _set_aside_unreadable(path)
+            problem = (
+                f"Could not read settings from {path} ({type(e).__name__}: {e}). "
+                "Starting with default settings; stored logins are kept. "
+                + (
+                    f"The unreadable file was kept as {kept}."
+                    if kept
+                    else "The unreadable file could not be backed up."
+                )
+            )
+            logger.error(problem)
+            LOAD_PROBLEMS.append(problem)
             return cls()
 
-        # Load secrets from keyring (overrides JSON values)
-        if is_available():
-            kr_twitch_at = get_secret(KEY_TWITCH_ACCESS_TOKEN)
-            kr_twitch_rt = get_secret(KEY_TWITCH_REFRESH_TOKEN)
-            kr_twitch_bat = get_secret(KEY_TWITCH_BROWSER_AUTH_TOKEN)
-            kr_twitch_cs = get_secret(KEY_TWITCH_CLIENT_SECRET)
-            kr_yt_cookies = get_secret(KEY_YOUTUBE_COOKIES)
-            kr_kick_at = get_secret(KEY_KICK_ACCESS_TOKEN)
-            kr_kick_rt = get_secret(KEY_KICK_REFRESH_TOKEN)
-            kr_kick_cs = get_secret(KEY_KICK_CLIENT_SECRET)
+    def _overlay_keyring_secrets(self, path: Path) -> None:
+        """Fill in secrets from the keyring, and move file-fallback secrets into it."""
+        if not credential_store.is_available():
+            return
 
-            # Migrate: if JSON has secrets but keyring doesn't, store in keyring
-            needs_resave = False
-            if settings.twitch.access_token and not kr_twitch_at:
-                store_secret(KEY_TWITCH_ACCESS_TOKEN, settings.twitch.access_token)
+        needs_resave = False
+        for key, section, name in _KEYRING_SECRETS:
+            holder = getattr(self, section)
+            in_keyring = credential_store.get_secret(key)
+            if in_keyring:
+                self._keyring_secrets.add(key)
+            if getattr(holder, name):
+                # save() only leaves a secret in the file when the keyring
+                # could not take it, so the file's value is the newer one even
+                # if the keyring still holds an older entry. Preferring the
+                # keyring here would bring back a token that has been rotated.
                 needs_resave = True
-            elif kr_twitch_at:
-                settings.twitch.access_token = kr_twitch_at
+            elif in_keyring:
+                setattr(holder, name, in_keyring)
 
-            if settings.twitch.refresh_token and not kr_twitch_rt:
-                store_secret(KEY_TWITCH_REFRESH_TOKEN, settings.twitch.refresh_token)
-                needs_resave = True
-            elif kr_twitch_rt:
-                settings.twitch.refresh_token = kr_twitch_rt
-
-            if settings.twitch.browser_auth_token and not kr_twitch_bat:
-                store_secret(KEY_TWITCH_BROWSER_AUTH_TOKEN, settings.twitch.browser_auth_token)
-                needs_resave = True
-            elif kr_twitch_bat:
-                settings.twitch.browser_auth_token = kr_twitch_bat
-
-            if settings.twitch.client_secret and not kr_twitch_cs:
-                store_secret(KEY_TWITCH_CLIENT_SECRET, settings.twitch.client_secret)
-                needs_resave = True
-            elif kr_twitch_cs:
-                settings.twitch.client_secret = kr_twitch_cs
-
-            if settings.youtube.cookies and not kr_yt_cookies:
-                store_secret(KEY_YOUTUBE_COOKIES, settings.youtube.cookies)
-                needs_resave = True
-            elif kr_yt_cookies:
-                settings.youtube.cookies = kr_yt_cookies
-
-            if settings.kick.access_token and not kr_kick_at:
-                store_secret(KEY_KICK_ACCESS_TOKEN, settings.kick.access_token)
-                needs_resave = True
-            elif kr_kick_at:
-                settings.kick.access_token = kr_kick_at
-
-            if settings.kick.refresh_token and not kr_kick_rt:
-                store_secret(KEY_KICK_REFRESH_TOKEN, settings.kick.refresh_token)
-                needs_resave = True
-            elif kr_kick_rt:
-                settings.kick.refresh_token = kr_kick_rt
-
-            if settings.kick.client_secret and not kr_kick_cs:
-                store_secret(KEY_KICK_CLIENT_SECRET, settings.kick.client_secret)
-                needs_resave = True
-            elif kr_kick_cs:
-                settings.kick.client_secret = kr_kick_cs
-
-            # Re-save to clear secrets from JSON after migration
-            if needs_resave:
-                settings.save(path)
-
-        return settings
+        # Re-save to move those secrets into the keyring and out of the file
+        if needs_resave:
+            try:
+                self.save(path)
+            except OSError:
+                logger.warning("Could not re-save settings after migrating secrets", exc_info=True)
 
     def save(self, path: Path | None = None) -> None:
         """Save settings to file."""
-        import logging
-
-        from .credential_store import (
-            KEY_KICK_ACCESS_TOKEN,
-            KEY_KICK_CLIENT_SECRET,
-            KEY_KICK_REFRESH_TOKEN,
-            KEY_TWITCH_ACCESS_TOKEN,
-            KEY_TWITCH_BROWSER_AUTH_TOKEN,
-            KEY_TWITCH_CLIENT_SECRET,
-            KEY_TWITCH_REFRESH_TOKEN,
-            KEY_YOUTUBE_COOKIES,
-            is_available,
-            secure_file_permissions,
-            store_secret,
-        )
-
-        _logger = logging.getLogger(__name__)
-
         if path is None:
             path = get_config_dir() / "settings.json"
 
         path.parent.mkdir(parents=True, exist_ok=True)
 
         # Store secrets in keyring, tracking which ones succeed
-        use_keyring = is_available()
+        use_keyring = credential_store.is_available()
         keyring_ok = {"twitch": True, "youtube": True, "kick": True}
         if use_keyring:
-            tw_ok = all(
-                [
-                    store_secret(KEY_TWITCH_ACCESS_TOKEN, self.twitch.access_token),
-                    store_secret(KEY_TWITCH_REFRESH_TOKEN, self.twitch.refresh_token),
-                    store_secret(KEY_TWITCH_BROWSER_AUTH_TOKEN, self.twitch.browser_auth_token),
-                    store_secret(KEY_TWITCH_CLIENT_SECRET, self.twitch.client_secret),
-                ]
-            )
-            if not tw_ok:
-                keyring_ok["twitch"] = False
-                _logger.warning("Keyring store failed for Twitch — falling back to file")
-
-            yt_ok = store_secret(KEY_YOUTUBE_COOKIES, self.youtube.cookies)
-            if not yt_ok:
-                keyring_ok["youtube"] = False
-                _logger.warning("Keyring store failed for YouTube — falling back to file")
-
-            kick_ok = all(
-                [
-                    store_secret(KEY_KICK_ACCESS_TOKEN, self.kick.access_token),
-                    store_secret(KEY_KICK_REFRESH_TOKEN, self.kick.refresh_token),
-                    store_secret(KEY_KICK_CLIENT_SECRET, self.kick.client_secret),
-                ]
-            )
-            if not kick_ok:
-                keyring_ok["kick"] = False
-                _logger.warning("Keyring store failed for Kick — falling back to file")
+            for key, section, name in _KEYRING_SECRETS:
+                value = getattr(getattr(self, section), name)
+                if value:
+                    if credential_store.store_secret(key, value):
+                        self._keyring_secrets.add(key)
+                    else:
+                        keyring_ok[section] = False
+                elif key in self._keyring_secrets:
+                    # We held this secret and it has been emptied: a logout.
+                    credential_store.delete_secret(key)
+                    self._keyring_secrets.discard(key)
+            for section, ok in keyring_ok.items():
+                if not ok:
+                    logger.warning(
+                        "Keyring store failed for %s — falling back to file", section.capitalize()
+                    )
         else:
             # No keyring available at all — secrets will be in plaintext JSON
             has_secrets = any(
-                [
-                    self.twitch.access_token,
-                    self.twitch.refresh_token,
-                    self.twitch.browser_auth_token,
-                    self.youtube.cookies,
-                    self.kick.access_token,
-                    self.kick.refresh_token,
-                ]
+                getattr(getattr(self, section), name)
+                for _key, section, name in _KEYRING_SECRETS
+                if name != "client_secret"
             )
             if has_secrets:
-                _logger.warning(
+                logger.warning(
                     "System keyring unavailable — credentials stored in plaintext "
                     "settings.json (protected by file permissions)"
                 )
@@ -548,6 +618,10 @@ class Settings:
                     f,
                     indent=2,
                 )
+                # Without this, a power loss soon after the rename can leave a
+                # truncated settings.json behind.
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, path)  # Atomic on POSIX
         except Exception:
             # Clean up temp file on error
@@ -559,7 +633,7 @@ class Settings:
 
         if not use_keyring:
             # Fallback: protect the file with restrictive permissions
-            secure_file_permissions(str(path))
+            credential_store.secure_file_permissions(str(path))
 
     @staticmethod
     def _validate_int(
@@ -621,70 +695,74 @@ class Settings:
         # UI preferences
         old_sort_mode = data.get("sort_mode", settings.sort_mode.value)
         # Valid sort modes: 0=Name, 1=Viewers, 2=Playing, 3=Last Seen, 4=Time Live
-        try:
-            settings.sort_mode = SortMode(old_sort_mode)
-        except ValueError:
-            settings.sort_mode = SortMode.VIEWERS  # Default to Viewers
+        settings.sort_mode = _enum_or(SortMode, old_sort_mode, SortMode.VIEWERS)
         settings.hide_offline = data.get("hide_offline", settings.hide_offline)
         settings.favorites_only = data.get("favorites_only", settings.favorites_only)
         settings.auto_launch_only = data.get("auto_launch_only", settings.auto_launch_only)
         old_ui_style = data.get("ui_style", settings.ui_style.value)
-        try:
-            settings.ui_style = UIStyle(old_ui_style)
-        except ValueError:
-            settings.ui_style = UIStyle.DEFAULT
+        settings.ui_style = _enum_or(UIStyle, old_ui_style, UIStyle.DEFAULT)
         settings.platform_colors = data.get("platform_colors", settings.platform_colors)
         settings.font_size = data.get("font_size", settings.font_size)
         old_theme_mode = data.get("theme_mode", settings.theme_mode.value)
-        try:
-            settings.theme_mode = ThemeMode(old_theme_mode)
-        except ValueError:
-            settings.theme_mode = ThemeMode.AUTO
+        settings.theme_mode = _enum_or(ThemeMode, old_theme_mode, ThemeMode.AUTO)
         settings.custom_theme_slug = data.get("custom_theme_slug", "")
         settings.custom_theme_base = data.get("custom_theme_base", "dark")
 
         # Twitch
-        if "twitch" in data:
+        if isinstance(data.get("twitch"), dict):
             settings.twitch = cls._simple_dc_from_dict(TwitchSettings, data["twitch"])
 
         # YouTube
-        if "youtube" in data:
+        if isinstance(data.get("youtube"), dict):
             settings.youtube = cls._simple_dc_from_dict(YouTubeSettings, data["youtube"])
 
         # Kick
-        if "kick" in data:
+        if isinstance(data.get("kick"), dict):
             settings.kick = cls._simple_dc_from_dict(KickSettings, data["kick"])
 
         # Chaturbate
-        if "chaturbate" in data:
+        if isinstance(data.get("chaturbate"), dict):
             settings.chaturbate = cls._simple_dc_from_dict(ChaturbateSettings, data["chaturbate"])
 
         # Streamlink
-        if "streamlink" in data:
+        if isinstance(data.get("streamlink"), dict):
             s = data["streamlink"]
+            # Missing keys take the dataclass defaults, so a file written by
+            # an older version does not come back with blank player arguments.
+            sd = StreamlinkSettings()
             settings.streamlink = StreamlinkSettings(
-                enabled=s.get("enabled", True),
-                path=s.get("path", "streamlink"),
-                player=s.get("player", "mpv"),
-                player_args=s.get("player_args", ""),
-                default_quality=StreamQuality(s.get("default_quality", "best")),
-                additional_args=s.get("additional_args", ""),
-                twitch_launch_method=LaunchMethod(s.get("twitch_launch_method", "streamlink")),
-                youtube_launch_method=LaunchMethod(s.get("youtube_launch_method", "yt-dlp")),
-                kick_launch_method=LaunchMethod(s.get("kick_launch_method", "streamlink")),
-                chaturbate_launch_method=LaunchMethod(s.get("chaturbate_launch_method", "yt-dlp")),
-                twitch_turbo=s.get("twitch_turbo", False),
-                show_console=s.get("show_console", False),
-                auto_close_console=s.get("auto_close_console", True),
-                record_streams=s.get("record_streams", False),
-                record_directory=s.get("record_directory", ""),
-                preview_on_hover=s.get("preview_on_hover", True),
-                preview_audio=s.get("preview_audio", False),
-                auto_play_enabled=s.get("auto_play_enabled", True),
+                enabled=s.get("enabled", sd.enabled),
+                path=s.get("path", sd.path),
+                player=s.get("player", sd.player),
+                player_args=s.get("player_args", sd.player_args),
+                default_quality=_enum_or(
+                    StreamQuality, s.get("default_quality"), sd.default_quality
+                ),
+                additional_args=s.get("additional_args", sd.additional_args),
+                twitch_launch_method=_enum_or(
+                    LaunchMethod, s.get("twitch_launch_method"), sd.twitch_launch_method
+                ),
+                youtube_launch_method=_enum_or(
+                    LaunchMethod, s.get("youtube_launch_method"), sd.youtube_launch_method
+                ),
+                kick_launch_method=_enum_or(
+                    LaunchMethod, s.get("kick_launch_method"), sd.kick_launch_method
+                ),
+                chaturbate_launch_method=_enum_or(
+                    LaunchMethod, s.get("chaturbate_launch_method"), sd.chaturbate_launch_method
+                ),
+                twitch_turbo=s.get("twitch_turbo", sd.twitch_turbo),
+                show_console=s.get("show_console", sd.show_console),
+                auto_close_console=s.get("auto_close_console", sd.auto_close_console),
+                record_streams=s.get("record_streams", sd.record_streams),
+                record_directory=s.get("record_directory", sd.record_directory),
+                preview_on_hover=s.get("preview_on_hover", sd.preview_on_hover),
+                preview_audio=s.get("preview_audio", sd.preview_audio),
+                auto_play_enabled=s.get("auto_play_enabled", sd.auto_play_enabled),
             )
 
         # Notifications
-        if "notifications" in data:
+        if isinstance(data.get("notifications"), dict):
             n = data["notifications"]
             settings.notifications = NotificationSettings(
                 enabled=n.get("enabled", True),
@@ -710,7 +788,7 @@ class Settings:
             )
 
         # Window (with validation for reasonable dimensions)
-        if "window" in data:
+        if isinstance(data.get("window"), dict):
             w = data["window"]
             settings.window = WindowSettings(
                 width=cls._validate_int(w.get("width"), 1000, min_val=200, max_val=10000),
@@ -722,15 +800,15 @@ class Settings:
             )
 
         # Chat
-        if "chat" in data:
+        if isinstance(data.get("chat"), dict):
             c = data["chat"]
-            builtin_data = c.get("builtin", {})
+            builtin_data = _as_dict(c.get("builtin"))
             chat_window = cls._simple_dc_from_dict(
-                ChatWindowSettings, builtin_data.get("window", {})
+                ChatWindowSettings, _as_dict(builtin_data.get("window"))
             )
             # Load dark/light color settings (with migration from legacy single-color fields)
-            dark_data = builtin_data.get("dark_colors", {})
-            light_data = builtin_data.get("light_colors", {})
+            dark_data = _as_dict(builtin_data.get("dark_colors"))
+            light_data = _as_dict(builtin_data.get("light_colors"))
 
             # Default dark colors
             dark_defaults = ChatColorSettings()
@@ -789,7 +867,7 @@ class Settings:
                 light_colors=light_colors,
             )
             # Chat logging settings
-            log_data = c.get("logging", {})
+            log_data = _as_dict(c.get("logging"))
             chat_logging = ChatLoggingSettings(
                 enabled=log_data.get("enabled", False),
                 max_disk_mb=cls._validate_int(
@@ -814,19 +892,19 @@ class Settings:
             )
 
         # Channel info
-        if "channel_info" in data:
+        if isinstance(data.get("channel_info"), dict):
             settings.channel_info = cls._simple_dc_from_dict(
                 ChannelInfoSettings, data["channel_info"]
             )
 
         # Channel icons
-        if "channel_icons" in data:
+        if isinstance(data.get("channel_icons"), dict):
             settings.channel_icons = cls._simple_dc_from_dict(
                 ChannelIconSettings, data["channel_icons"]
             )
 
         # Performance (with validation to prevent resource exhaustion)
-        if "performance" in data:
+        if isinstance(data.get("performance"), dict):
             perf = data["performance"]
             settings.performance = PerformanceSettings(
                 youtube_concurrency=cls._validate_int(
@@ -838,8 +916,12 @@ class Settings:
             )
 
         # Logging
-        if "logging" in data:
+        if isinstance(data.get("logging"), dict):
             settings.logging = cls._simple_dc_from_dict(LoggingSettings, data["logging"])
+
+        # Whatever the file held, every field ends up with a value of the
+        # type the rest of the app expects.
+        _repair_types(settings, cls())
 
         return settings
 
@@ -883,3 +965,184 @@ class Settings:
                     result["kick"].pop(key, None)
 
         return result
+
+
+# ---------------------------------------------------------------------------
+# Importing settings from an export file
+# ---------------------------------------------------------------------------
+
+# Never taken from an import file. An export is something people pass around
+# ("here is my channel list"), so it must not be able to hand over credentials,
+# choose which program runs, point the app at paths on another machine, or
+# move windows. apply_imported_settings() reports these when a file sets them.
+_IMPORT_EXCLUDED: frozenset[str] = frozenset(
+    {
+        # Secrets
+        "twitch.client_id",
+        "twitch.client_secret",
+        "twitch.access_token",
+        "twitch.refresh_token",
+        "twitch.browser_auth_token",
+        "youtube.api_key",
+        "youtube.cookies",
+        "kick.client_id",
+        "kick.client_secret",
+        "kick.access_token",
+        "kick.refresh_token",
+        # Programs and their arguments
+        "streamlink.path",
+        "streamlink.player",
+        "streamlink.player_args",
+        "streamlink.additional_args",
+        # Directories and files
+        "streamlink.record_directory",
+        "logging.log_directory",
+        "notifications.custom_sound_path",
+        "notifications.mention_custom_sound_path",
+        # Window geometry
+        "window.width",
+        "window.height",
+        "window.x",
+        "window.y",
+        "window.maximized",
+        "chat.builtin.window.width",
+        "chat.builtin.window.height",
+        "chat.builtin.window.x",
+        "chat.builtin.window.y",
+    }
+)
+
+# Also never imported, but not worth telling the user about: these record
+# something about this installation rather than a preference. A login name
+# belongs to the account whose credentials are not imported, and several
+# places treat a non-empty one as "signed in".
+_IMPORT_LOCAL_STATE: frozenset[str] = frozenset(
+    {
+        "close_to_tray_asked",
+        "twitch.login_name",
+        "youtube.login_name",
+        "kick.login_name",
+        "chaturbate.login_name",
+    }
+)
+
+# The same limits _from_dict applies when loading settings.json.
+_IMPORT_INT_RANGES: dict[str, tuple[int, int]] = {
+    "refresh_interval": (10, 3600),
+    "emote_cache_mb": (50, 5000),
+    "notifications.timeout_seconds": (0, 60),
+    "chat.builtin.font_size": (8, 72),
+    "chat.builtin.line_spacing": (0, 20),
+    "chat.builtin.max_messages": (100, 50000),
+    "chat.logging.max_disk_mb": (10, 5000),
+    "chat.logging.history_lines": (10, 1000),
+    "performance.youtube_concurrency": (1, 50),
+    "performance.kick_concurrency": (1, 50),
+}
+
+# String settings that are really a choice from a fixed list.
+_IMPORT_CHOICES: dict[str, frozenset[str]] = {
+    "custom_theme_base": frozenset({"dark", "light"}),
+    "notifications.backend": frozenset({"auto", "dbus", "notify-send"}),
+    "notifications.urgency": frozenset({"low", "normal", "critical"}),
+    "chat.mode": frozenset({"browser", "builtin"}),
+    "chat.browser": frozenset({"default", "chrome", "chromium", "edge", "firefox"}),
+    "chat.builtin.timestamp_format": frozenset({"12h", "24h"}),
+    "chat.builtin.moderated_message_display": frozenset({"strikethrough", "truncated", "hidden"}),
+    "chat.logging.log_format": frozenset({"jsonl", "text"}),
+    "logging.log_level": frozenset({"INFO", "DEBUG"}),
+}
+
+_IMPORT_TIME_FIELDS = frozenset(
+    {"notifications.quiet_hours_start", "notifications.quiet_hours_end"}
+)
+_HH_MM_RE = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
+_IMPORT_COLOR_PREFIXES = ("chat.builtin.dark_colors.", "chat.builtin.light_colors.")
+
+
+def _imported_value(dotted: str, current: Any, raw: Any) -> Any:
+    """Validate one imported value against the field it is for.
+
+    Returns the value to assign, or ``_MISMATCH`` to keep the current one.
+    """
+    if isinstance(current, _Enum):
+        # bool is an int, and True == 1 would otherwise select a member.
+        if isinstance(raw, bool):
+            return _MISMATCH
+        try:
+            return type(current)(raw)
+        except (ValueError, TypeError, KeyError):
+            return _MISMATCH
+
+    value = _conform(current, raw)
+    if value is _MISMATCH:
+        return _MISMATCH
+    if dotted in _IMPORT_INT_RANGES:
+        low, high = _IMPORT_INT_RANGES[dotted]
+        return max(low, min(high, value))
+    if dotted in _IMPORT_CHOICES and value not in _IMPORT_CHOICES[dotted]:
+        return _MISMATCH
+    if dotted in _IMPORT_TIME_FIELDS and not _HH_MM_RE.fullmatch(value):
+        return _MISMATCH
+    if dotted.startswith(_IMPORT_COLOR_PREFIXES) and not is_hex_color(value):
+        return _MISMATCH
+    return value
+
+
+def _apply_imported(target: Any, data: dict[str, Any], prefix: str, skipped: list[str]) -> None:
+    for f in dc_fields(target):
+        if f.name not in data:
+            continue
+        raw = data[f.name]
+        dotted = prefix + f.name
+        current = getattr(target, f.name)
+
+        if is_dataclass(current):
+            if isinstance(raw, dict):
+                _apply_imported(current, raw, dotted + ".", skipped)
+            continue
+        if dotted in _IMPORT_LOCAL_STATE:
+            continue
+        if dotted in _IMPORT_EXCLUDED:
+            if raw is not None and raw != "" and raw != current:
+                skipped.append(dotted)
+            continue
+
+        value = _imported_value(dotted, current, raw)
+        if value is _MISMATCH:
+            continue
+        # Lists and dicts are refilled rather than replaced, for the same
+        # reason the sub-objects are: something may be holding on to them.
+        if isinstance(current, list):
+            current[:] = value
+        elif isinstance(current, dict):
+            current.clear()
+            current.update(value)
+        else:
+            setattr(target, f.name, value)
+
+
+def apply_imported_settings(settings: Settings, data: dict[str, Any]) -> list[str]:
+    """Copy the preferences from an export file's ``settings`` object into ``settings``.
+
+    Values are assigned field by field **in place**: every sub-object
+    (``settings.streamlink``, ``.notifications``, ``.chat`` and so on) and
+    every list and dict keeps its identity, because the stream launcher, the
+    notifier, the chat launcher and the API clients hold references to them.
+
+    Missing keys, unknown keys, values of the wrong type, unknown enum members
+    and unknown choices are ignored, leaving the current value. Numbers are
+    clamped to the same ranges as when settings.json is loaded.
+
+    Never imported: secrets, anything naming a program or its arguments,
+    directories and file paths, and window geometry (``_IMPORT_EXCLUDED``), and
+    the account state in ``_IMPORT_LOCAL_STATE``.
+
+    Returns the dotted names of the ``_IMPORT_EXCLUDED`` fields the file tried
+    to set to a non-empty value different from the current one, in settings
+    order, so the caller can tell the user what was left alone.
+    """
+    skipped: list[str] = []
+    if isinstance(data, dict):
+        _apply_imported(settings, data, "", skipped)
+    return skipped
