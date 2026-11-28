@@ -18,6 +18,15 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TWITCH_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
+# 7TV v3 flag bits: ActiveEmoteFlag.ZeroWidth and EmoteFlag.ZeroWidth
+_SEVENTV_ACTIVE_ZERO_WIDTH = 1
+_SEVENTV_EMOTE_ZERO_WIDTH = 256
+
+
+def _flag_bits(value: Any) -> int:
+    """A flags field as an int; anything else (null, missing) counts as no flags."""
+    return value if isinstance(value, int) else 0
+
 
 @asynccontextmanager
 async def _optional_session(session: aiohttp.ClientSession | None = None, **kwargs: Any):  # type: ignore[no-untyped-def]
@@ -292,8 +301,15 @@ class SevenTVProvider(BaseEmoteProvider):
         image_set = ImageSet(specs)
         url_template = specs[2].url
 
-        flags = emote_data.get("flags", 0)
-        zero_width = bool(flags & 1)  # ZeroWidth flag
+        # A set entry wraps the emote itself in "data", and the two carry
+        # different flag enums. Zero-width is bit 0 of the entry's flags and
+        # bit 8 of the wrapped emote's; bit 0 of the wrapped emote's flags
+        # means "private", so testing it there never found an overlay.
+        zero_width = bool(_flag_bits(data.get("flags")) & _SEVENTV_ACTIVE_ZERO_WIDTH)
+        if emote_data is not data:
+            zero_width = zero_width or bool(
+                _flag_bits(emote_data.get("flags")) & _SEVENTV_EMOTE_ZERO_WIDTH
+            )
 
         return ChatEmote(
             id=emote_id,
