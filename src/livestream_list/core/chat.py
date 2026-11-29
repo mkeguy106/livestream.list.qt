@@ -3,11 +3,12 @@
 import logging
 import shutil
 import subprocess
-import webbrowser
+import threading
 
 from .models import StreamPlatform
 from .platform import IS_FLATPAK, IS_WINDOWS, host_command
 from .settings import ChatSettings
+from .urls import is_web_url, open_url
 
 logger = logging.getLogger(__name__)
 
@@ -99,87 +100,68 @@ class ChatLauncher:
 
     def _open_url_in_browser(self, url: str, description: str) -> bool:
         """
-        Open a URL in the configured browser.
+        Open a URL in the configured browser, without blocking the caller.
 
         Args:
             url: The URL to open.
             description: Description for logging (e.g., "chat for channelname").
 
         Returns:
-            True if successful, False otherwise.
+            True if the URL was handed to a browser, False otherwise.
         """
+        # The URL becomes a command-line argument for a browser, and part of
+        # it is a channel name from the network.
+        if not is_web_url(url):
+            logger.warning("Not opening %s: %r is not a web address", description, url)
+            return False
+
         browser = self.settings.browser
-
         try:
-            # For Flatpak with new_window, we need to call browser directly via host
-            if IS_FLATPAK and self.settings.new_window:
-                # Try to find a browser to use with --new-window
-                browser_to_use = None
-                if browser != "default":
-                    browser_to_use = self._find_browser_executable(browser)
-
-                # If no specific browser set or not found, try common browsers
-                if not browser_to_use:
-                    for browser_name in ["firefox", "chrome", "chromium", "edge"]:
-                        browser_to_use = self._find_browser_executable(browser_name)
-                        if browser_to_use:
-                            break
-
-                if browser_to_use:
-                    cmd = host_command([browser_to_use, "--new-window", url])
-                    subprocess.Popen(
-                        cmd,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    logger.info(f"Opened {description} in {browser_to_use} (new window)")
-                    return True
-                else:
-                    # Fallback to xdg-open (won't be new window)
-                    cmd = host_command(["xdg-open", url])
-                    subprocess.Popen(
-                        cmd,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    logger.info(f"Opened {description} via xdg-open (new window not supported)")
-                    return True
-
-            elif browser == "default":
-                # Use system default browser (non-Flatpak or new_window=False)
-                if self.settings.new_window:
-                    webbrowser.open_new(url)
-                else:
-                    webbrowser.open(url)
-                logger.info(f"Opened {description} in default browser")
+            if browser == "default":
+                return self._open_in_default_browser(url, description)
+            if IS_FLATPAK:
+                # Finding a named browser means asking the host for each of
+                # its possible command names, which can take seconds.
+                threading.Thread(
+                    target=self._open_in_named_browser,
+                    args=(browser, url, description),
+                    daemon=True,
+                    name="open-browser",
+                ).start()
                 return True
+            return self._open_in_named_browser(browser, url, description)
+        except Exception as e:
+            logger.error(f"Failed to open {description}: {e}")
+            return False
 
-            else:
-                # Find browser executable
-                executable = self._find_browser_executable(browser)
-                if executable:
-                    # Launch browser with URL
-                    cmd = [executable]
-                    if self.settings.new_window:
-                        cmd.append("--new-window")
-                    cmd.append(url)
-                    cmd = host_command(cmd) if IS_FLATPAK else cmd
-                    subprocess.Popen(
-                        cmd,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    logger.info(f"Opened {description} in {browser}")
-                    return True
-                else:
-                    # Fallback to default browser
-                    if self.settings.new_window:
-                        webbrowser.open_new(url)
-                    else:
-                        webbrowser.open(url)
-                    logger.info(f"Opened {description} in default browser (fallback)")
-                    return True
+    def _open_in_default_browser(self, url: str, description: str) -> bool:
+        """Open a URL in the system's default browser.
 
+        "New window" cannot be asked of a default browser: the desktop's URL
+        opener (and the portal, inside Flatpak) takes a URL and nothing else.
+        """
+        opened = open_url(url)
+        if opened:
+            logger.info(f"Opened {description} in default browser")
+        return opened
+
+    def _open_in_named_browser(self, browser: str, url: str, description: str) -> bool:
+        """Open a URL in a specific browser, or the default one if it is not installed."""
+        try:
+            executable = self._find_browser_executable(browser)
+            if not executable:
+                return self._open_in_default_browser(url, f"{description} (fallback)")
+            cmd = [executable]
+            if self.settings.new_window:
+                cmd.append("--new-window")
+            cmd.append(url)
+            subprocess.Popen(
+                host_command(cmd),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            logger.info(f"Opened {description} in {browser}")
+            return True
         except Exception as e:
             logger.error(f"Failed to open {description}: {e}")
             return False
