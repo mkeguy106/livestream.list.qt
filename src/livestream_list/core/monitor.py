@@ -424,15 +424,16 @@ class StreamMonitor:
             return key in self._channels
 
     def reset_all_sessions(self) -> None:
-        """Reset all API client sessions.
+        """Forget the calling thread's API client sessions.
 
-        Call before running async operations in a new event loop.
+        Call before running async operations in a new event loop. Sessions in
+        use by other worker threads are not touched.
         """
         for client in self._clients.values():
             client.reset_session()
 
     async def close_all_sessions(self) -> None:
-        """Close all API client sessions."""
+        """Close the API client sessions that belong to the running event loop."""
         for client in self._clients.values():
             await client.close()
 

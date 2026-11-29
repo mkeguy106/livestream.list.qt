@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
@@ -48,6 +49,16 @@ class BaseApiClient(ABC):
     """Abstract base class for streaming platform API clients."""
 
     def __init__(self) -> None:
+        # One session per event loop. The clients are shared by every
+        # AsyncWorker thread, each running its own loop, and an aiohttp session
+        # only works on the loop that created it: handing a refresh the session
+        # of a worker that started mid-flight failed every request in progress.
+        # Each entry also records the thread that created it, so reset_session()
+        # can tell which sessions belong to its caller.
+        self._loop_sessions: dict[asyncio.AbstractEventLoop, tuple[int, aiohttp.ClientSession]] = {}
+        self._sessions_lock = threading.Lock()
+        # An explicitly injected session (tests). Takes precedence when set, and
+        # is never closed or dropped by this class.
         self._session: aiohttp.ClientSession | None = None
 
     @property
@@ -64,44 +75,56 @@ class BaseApiClient(ABC):
 
     @property
     def session(self) -> aiohttp.ClientSession:
-        """Get or create the HTTP session."""
-        if self._session is None or self._session.closed:
+        """Get or create the HTTP session for the running event loop.
+
+        Must be called from a coroutine: the session belongs to that loop.
+        """
+        if self._session is not None and not self._session.closed:
+            return self._session
+
+        loop = asyncio.get_running_loop()
+        with self._sessions_lock:
+            entry = self._loop_sessions.get(loop)
+            if entry is not None and not entry[1].closed:
+                return entry[1]
             # Use explicit timeout to avoid Python 3.11 compatibility issues
             timeout = aiohttp.ClientTimeout(total=30)
             connector = aiohttp.TCPConnector(limit=50)
-            self._session = aiohttp.ClientSession(timeout=timeout, connector=connector)
-        return self._session
+            session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+            self._loop_sessions[loop] = (threading.get_ident(), session)
+            return session
 
     async def close(self) -> None:
-        """Close the HTTP session."""
-        if self._session and not self._session.closed:
-            try:
-                await self._session.close()
-                # Allow time for underlying connections to fully close
-                # This prevents "Unclosed connector" warnings from aiohttp
-                await asyncio.sleep(0.1)
-            except RuntimeError as e:
-                # Session may be attached to a different event loop
-                # This can happen when sessions are created in worker threads
-                # Just log and continue - the session will be garbage collected
-                if "attached to a different loop" in str(e):
-                    logger.debug(f"Session attached to different loop, skipping close: {e}")
-                else:
-                    raise
-            finally:
-                self._session = None
+        """Close the running event loop's HTTP session.
+
+        Sessions that belong to other loops are left alone: another worker
+        thread may be in the middle of a request on one.
+        """
+        with self._sessions_lock:
+            entry = self._loop_sessions.pop(asyncio.get_running_loop(), None)
+        if entry is None or entry[1].closed:
+            return
+        await entry[1].close()
+        # Allow time for underlying connections to fully close
+        # This prevents "Unclosed connector" warnings from aiohttp
+        await asyncio.sleep(0.1)
 
     def reset_session(self) -> None:
-        """Reset the HTTP session.
+        """Forget the calling thread's HTTP session without closing it.
 
-        This should be called before running async operations in a new event loop
-        to avoid 'attached to a different event loop' errors with aiohttp.
-        The session will be lazily recreated on next access.
+        Call before and after running an event loop on a worker thread; the
+        session is lazily recreated on next access. Only sessions created on
+        the calling thread are dropped, plus any whose loop has since been
+        closed, so a worker that is mid-request on another thread keeps its
+        session.
 
         Note: Call close() first if the session's event loop is still running.
-        This method is intended for use after the loop has been closed.
         """
-        self._session = None
+        thread_id = threading.get_ident()
+        with self._sessions_lock:
+            for loop, (owner, _session) in list(self._loop_sessions.items()):
+                if owner == thread_id or loop.is_closed():
+                    del self._loop_sessions[loop]
 
     async def _retry_with_backoff(
         self,
