@@ -13,12 +13,17 @@ from PySide6.QtWidgets import (
 
 from ...chat.emotes.cache import EmoteCache
 from ...chat.models import ChatEmote
+from ...core.text_offsets import from_utf16_offset, to_utf16_offset, utf16_len
 from ..theme import get_theme
 
 logger = logging.getLogger(__name__)
 
 MAX_SUGGESTIONS = 15
 MIN_TRIGGER_LENGTH = 1  # Minimum chars after ':' to start suggesting
+# Return only completes once this many characters follow the ':'. With fewer,
+# the popup is a guess (":D" matches every emote containing a "d"), and Return
+# has to keep meaning "send".
+MIN_RETURN_LENGTH = 2
 
 # 3rd party emote providers that should show for all platforms
 THIRD_PARTY_PROVIDERS = {"7tv", "bttv", "ffz"}
@@ -38,7 +43,11 @@ class EmoteCompleter(QWidget):
         self._input = input_widget
         self._emote_map: dict[str, ChatEmote] = {}  # name -> emote
         self._image_store: EmoteCache | None = None
-        self._trigger_pos: int = -1  # Position of the ':' trigger
+        # Position of the ':' trigger, as a Python (code point) index into the
+        # input text. Qt's cursor positions are UTF-16 offsets; see text_offsets.
+        self._trigger_pos: int = -1
+        self._partial: str = ""  # What the user typed after the ':'
+        self._navigated = False  # User moved the selection with Up/Down
         self._active = False
         self._platform: str = ""  # Current platform (twitch, kick, youtube)
         self._usage_counts: dict[str, int] = {}  # emote_name -> usage count (per session)
@@ -131,6 +140,10 @@ class EmoteCompleter(QWidget):
         if not self._active or not self.isVisible():
             return False
 
+        if key == Qt.Key.Key_Return and not self._return_completes():
+            # Leave Return to the input, which sends the message as typed.
+            return False
+
         if key == Qt.Key.Key_Tab or key == Qt.Key.Key_Return:
             current = self._list.currentItem()
             if current:
@@ -140,11 +153,13 @@ class EmoteCompleter(QWidget):
             self._dismiss()
             return True
         elif key == Qt.Key.Key_Down:
+            self._navigated = True
             row = self._list.currentRow()
             if row < self._list.count() - 1:
                 self._list.setCurrentRow(row + 1)
             return True
         elif key == Qt.Key.Key_Up:
+            self._navigated = True
             row = self._list.currentRow()
             if row > 0:
                 self._list.setCurrentRow(row - 1)
@@ -152,9 +167,13 @@ class EmoteCompleter(QWidget):
 
         return False
 
+    def _return_completes(self) -> bool:
+        """Whether Return should pick the selected emote rather than send."""
+        return self._navigated or len(self._partial) >= MIN_RETURN_LENGTH
+
     def _on_text_changed(self, text: str) -> None:
         """Check for ':' trigger and update suggestions."""
-        cursor_pos = self._input.cursorPosition()
+        cursor_pos = from_utf16_offset(text, self._input.cursorPosition())
 
         # Find the last ':' before cursor
         trigger_pos = text.rfind(":", 0, cursor_pos)
@@ -180,6 +199,8 @@ class EmoteCompleter(QWidget):
             return
 
         self._trigger_pos = trigger_pos
+        self._partial = partial
+        self._navigated = False
         self._active = True
         self._update_suggestions(partial)
 
@@ -256,14 +277,19 @@ class EmoteCompleter(QWidget):
         # Get original emote name (stored in UserRole, fallback to text)
         emote_name = item.data(Qt.ItemDataRole.UserRole) or item.text()
         self.record_usage(emote_name)
-        if self._trigger_pos >= 0:
-            cursor_pos = self._input.cursorPosition()
-            trigger_pos = self._trigger_pos  # Save before setText triggers textChanged
-            # Replace from ':' to cursor with the emote name + space
-            text = self._input.text()
-            new_text = text[:trigger_pos] + emote_name + " " + text[cursor_pos:]
-            self._input.setText(new_text)
-            self._input.setCursorPosition(trigger_pos + len(emote_name) + 1)
+        text = self._input.text()
+        cursor_pos = from_utf16_offset(text, self._input.cursorPosition())
+        trigger_pos = self._trigger_pos  # Save before the edit triggers textChanged
+        # Only edit if the popup still describes the text: the caret can be
+        # moved with the mouse while it is open.
+        if 0 <= trigger_pos < cursor_pos and text[trigger_pos] == ":":
+            # Replace from ':' to cursor with the emote name + space. Selecting
+            # and inserting keeps the edit on the undo stack; setText() would
+            # clear it.
+            self._input.setSelection(
+                to_utf16_offset(text, trigger_pos), utf16_len(text[trigger_pos:cursor_pos])
+            )
+            self._input.insert(emote_name + " ")
 
         self._dismiss()
 
@@ -284,4 +310,6 @@ class EmoteCompleter(QWidget):
         """Hide the completer."""
         self._active = False
         self._trigger_pos = -1
+        self._partial = ""
+        self._navigated = False
         self.hide()
