@@ -14,6 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import subprocess
 import sys
 import time
+import webbrowser
 from datetime import datetime, timezone
 
 import pytest
@@ -22,6 +23,8 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
+from livestream_list.core import urls
+from livestream_list.core.chat import ChatLauncher
 from livestream_list.core.models import Channel, Livestream, StreamPlatform
 from livestream_list.core.monitor import StreamMonitor
 from livestream_list.core.settings import Settings, ThemeMode
@@ -54,6 +57,20 @@ def isolated(qapp, tmp_path, monkeypatch):
         raise AssertionError("a test tried to run qdbus6")
 
     monkeypatch.setattr(window_utils, "_qdbus6", no_kwin)
+
+    # Nothing here may reach the desktop or the network, whatever a click
+    # happens to land on and whatever version of the code is under test: a
+    # stray click on a row's browser or chat button would otherwise open a
+    # real browser tab, and a play would start a real player.
+    def blocked(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(webbrowser, "open", blocked)
+    monkeypatch.setattr(webbrowser, "open_new", blocked)
+    monkeypatch.setattr(urls, "_open", blocked)
+    for name in ("_open_url_in_browser", "open_chat", "open_channel", "open_chat_app_mode"):
+        monkeypatch.setattr(ChatLauncher, name, blocked)
+    monkeypatch.setattr(MainWindow, "_check_chaturbate_room_status", staticmethod(lambda _id: ""))
     yield
     for widget in QApplication.topLevelWidgets():
         widget.hide()
@@ -91,6 +108,7 @@ class FakeStreamlink:
     def __init__(self):
         self.playing: set[str] = set()
         self.stopped: list[str] = []
+        self.launched: list[str] = []
 
     def get_playing_streams(self):
         return list(self.playing)
@@ -102,6 +120,11 @@ class FakeStreamlink:
         self.stopped.append(key)
         self.playing.discard(key)
         return True
+
+    def launch(self, livestream, quality=None):
+        # Never starts a player, whatever a test ends up clicking
+        self.launched.append(livestream.stream_key)
+        return None
 
 
 class FakeTray:
