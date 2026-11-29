@@ -98,7 +98,7 @@ class GeneralTab(QScrollArea):
         self.autostart_cb.stateChanged.connect(self._on_autostart_changed)
         startup_layout.addRow(self.autostart_cb)
 
-        self.background_cb = QCheckBox("Run in background when closed")
+        self.background_cb = QCheckBox("Keep running (minimized) when the window is closed")
         self.background_cb.setChecked(self.app.settings.close_to_tray)
         self.background_cb.setToolTip(
             "Closing the window minimizes it instead of quitting, so you still get "
