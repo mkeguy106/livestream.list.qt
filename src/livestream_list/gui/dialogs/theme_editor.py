@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
@@ -30,6 +31,7 @@ from ...core.theme_data import (
     THEME_COLOR_CATEGORIES,
     THEME_COLOR_LABELS,
     ThemeData,
+    _is_safe_color,
     delete_theme_file,
     export_theme,
     import_theme,
@@ -39,11 +41,22 @@ from ...core.theme_data import (
     theme_data_to_theme_colors,
 )
 from ..theme import ThemeManager, get_app_stylesheet
+from .themed import follow_theme, set_tone, tone_color
 
 if TYPE_CHECKING:
     from ..app import Application
 
 logger = logging.getLogger(__name__)
+
+
+def is_valid_color(text: str) -> bool:
+    """Whether a colour field's text can be used as it stands.
+
+    The same rule theme files are loaded with (a hex value or a plain colour
+    name), plus Qt having to understand it: the loader lets any word through
+    as a possible colour name, and "blurple" is not one.
+    """
+    return _is_safe_color(text) and QColor(text).isValid()
 
 
 class ThemeEditorWidget(QWidget):
@@ -91,6 +104,14 @@ class ThemeEditorWidget(QWidget):
 
         layout.addLayout(top_bar)
 
+        # Why the form below is greyed out, for the themes where it is.
+        self._builtin_note = QLabel(
+            "Built-in themes can't be edited. Click Customize to make an editable copy."
+        )
+        self._builtin_note.setWordWrap(True)
+        set_tone(self._builtin_note, "hint")
+        layout.addWidget(self._builtin_note)
+
         # --- Scroll area for color editor ---
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -130,12 +151,19 @@ class ThemeEditorWidget(QWidget):
                 # Hex color line edit
                 edit = QLineEdit()
                 edit.setMaximumWidth(100)
-                edit.setPlaceholderText("#RRGGBB")
+                # These fields carry transparency, written in front of the colour.
+                edit.setPlaceholderText(
+                    "#AARRGGBB" if field_name in ALPHA_COLOR_FIELDS else "#RRGGBB"
+                )
                 row.addWidget(edit)
 
-                # Reset button
-                reset_btn = QPushButton("Reset")
-                reset_btn.setFixedWidth(50)
+                # Back to the stock colour for this item. Named "Default"
+                # because that is what it restores: the standard dark or light
+                # value, not the theme's last saved one (Discard Changes does that).
+                reset_btn = QPushButton("Default")
+                reset_btn.setToolTip(
+                    "Use the standard color for this item (from the plain dark or light theme)"
+                )
                 row.addWidget(reset_btn)
                 row.addStretch()
 
@@ -148,6 +176,10 @@ class ThemeEditorWidget(QWidget):
                 edit.textChanged.connect(lambda t, s=swatch: self._update_swatch(s, t))
                 edit.editingFinished.connect(self._on_color_changed)
                 fn = field_name  # capture for lambda
+                # Outline a value that is not a colour, and keep the outline's
+                # colour right when the theme under it changes.
+                edit.textChanged.connect(lambda _t, f=fn: self._mark_validity(f))
+                follow_theme(edit, partial(self._mark_validity, fn))
                 if field_name in ALPHA_COLOR_FIELDS:
                     swatch.clicked.connect(lambda checked=False, f=fn: self._pick_color_alpha(f))
                 else:
@@ -178,11 +210,18 @@ class ThemeEditorWidget(QWidget):
         btn_row.addWidget(self._discard_btn)
 
         self._delete_btn = QPushButton("Delete Theme")
-        self._delete_btn.setStyleSheet("color: #e05555;")
+        set_tone(self._delete_btn, "error")
         self._delete_btn.clicked.connect(self._on_delete)
         btn_row.addWidget(self._delete_btn)
 
         btn_row.addStretch()
+
+        # Edits are applied to the whole app as they are made, which looks
+        # like they were saved. This says they were not.
+        self._unsaved_label = QLabel("Unsaved changes")
+        self._unsaved_label.setStyleSheet("font-weight: bold;")
+        self._unsaved_label.hide()
+        btn_row.addWidget(self._unsaved_label)
         layout.addLayout(btn_row)
 
     # -----------------------------------------------------------------
@@ -266,11 +305,11 @@ class ThemeEditorWidget(QWidget):
             is_builtin = td.builtin
             self._set_editor_enabled(not is_builtin)
             self._customize_btn.setVisible(is_builtin)
+            self._builtin_note.setVisible(is_builtin)
             self._delete_btn.setVisible(not is_builtin)
-            self._save_btn.setEnabled(not is_builtin)
-            self._discard_btn.setEnabled(not is_builtin)
         finally:
             self._loading = False
+        self._update_unsaved_state()
 
     def _set_editor_enabled(self, enabled: bool) -> None:
         """Enable/disable the color editor fields."""
@@ -281,6 +320,105 @@ class ThemeEditorWidget(QWidget):
             swatch.setEnabled(enabled)
         for reset in self._color_resets.values():
             reset.setEnabled(enabled)
+
+    # -----------------------------------------------------------------
+    # Unsaved changes
+    # -----------------------------------------------------------------
+
+    def _mark_validity(self, field_name: str) -> None:
+        """Outline a colour field whose text is not a colour, and say what is expected."""
+        edit = self._color_edits[field_name]
+        if is_valid_color(edit.text().strip()):
+            sheet, tip = "", ""
+        else:
+            sheet = f"QLineEdit, QLineEdit:focus {{ border: 1px solid {tone_color('error')}; }}"
+            wanted = "#AARRGGBB" if field_name in ALPHA_COLOR_FIELDS else "#RRGGBB"
+            tip = f"Not a color. Use {wanted}. Until then the previous color stays in use."
+        if edit.styleSheet() != sheet:
+            edit.setStyleSheet(sheet)
+        edit.setToolTip(tip)
+
+    def _collect_colors(self) -> dict[str, str]:
+        """Every colour as it would be saved: the fields' values where they are
+        valid, and the colour in use for a field that currently is not."""
+        colors: dict[str, str] = {}
+        if self._editing_data is not None:
+            colors = theme_colors_to_dict(theme_data_to_theme_colors(self._editing_data))
+        for field_name, edit in self._color_edits.items():
+            val = edit.text().strip()
+            if is_valid_color(val):
+                colors[field_name] = val
+        return colors
+
+    def has_unsaved_changes(self) -> bool:
+        """Whether the theme being edited differs from what is on disk."""
+        editing, saved = self._editing_data, self._saved_data
+        if editing is None or saved is None or editing.builtin:
+            return False
+        if editing.name != saved.name:
+            return True
+        return theme_colors_to_dict(theme_data_to_theme_colors(editing)) != theme_colors_to_dict(
+            theme_data_to_theme_colors(saved)
+        )
+
+    def _update_unsaved_state(self) -> None:
+        """Show the "Unsaved changes" marker and offer Save/Discard only when there are any."""
+        dirty = self.has_unsaved_changes()
+        self._unsaved_label.setVisible(dirty)
+        self._save_btn.setEnabled(dirty)
+        self._discard_btn.setEnabled(dirty)
+
+    def _ask_about_unsaved_changes(self) -> str:
+        """Ask what to do with unsaved edits: "save", "discard" or "cancel"."""
+        name = self._editing_data.name if self._editing_data else ""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Unsaved Theme Changes")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f'The theme "{name or "Untitled"}" has changes that are not saved.')
+        box.setInformativeText(
+            "Save them, or discard them and go back to the colors that were last saved?"
+        )
+        save_btn = box.addButton("Save", QMessageBox.ButtonRole.AcceptRole)
+        discard_btn = box.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is save_btn:
+            return "save"
+        if clicked is discard_btn:
+            return "discard"
+        return "cancel"
+
+    def resolve_unsaved_changes(self) -> bool:
+        """Settle unsaved edits before leaving the theme. False means "stay here".
+
+        Called before switching themes, importing one, and closing
+        Preferences: each of those used to drop the edits without a word,
+        while the live preview made them look saved.
+        """
+        if not self.has_unsaved_changes():
+            return True
+        choice = self._ask_about_unsaved_changes()
+        if choice == "save":
+            self._on_save()
+            return True
+        if choice == "discard":
+            self._on_discard()
+            return True
+        return False
+
+    def _select_combo_slug(self, slug: str) -> None:
+        """Point the theme list back at ``slug`` without loading anything."""
+        idx = self._theme_combo.findData(slug)
+        if idx < 0:
+            return
+        self._loading = True
+        try:
+            self._theme_combo.setCurrentIndex(idx)
+        finally:
+            self._loading = False
 
     # -----------------------------------------------------------------
     # Signal handlers
@@ -297,6 +435,12 @@ class ThemeEditorWidget(QWidget):
         # Find the theme
         td = self._find_theme(slug)
         if td is None:
+            return
+
+        if not self.resolve_unsaved_changes():
+            # Cancelled: stay on the theme being edited.
+            if self._editing_data is not None:
+                self._select_combo_slug(self._editing_data.slug)
             return
 
         self._load_theme_into_editor(td)
@@ -319,15 +463,14 @@ class ThemeEditorWidget(QWidget):
         if self._editing_data.builtin:
             return
 
-        # Update editing data from UI
+        # Update editing data from UI. A field that does not hold a colour
+        # keeps the colour it had (the field itself is outlined).
         self._editing_data.name = self._name_edit.text().strip()
-        for field_name, edit in self._color_edits.items():
-            val = edit.text().strip()
-            if val:
-                self._editing_data.colors[field_name] = val
+        self._editing_data.colors = self._collect_colors()
 
         # Live preview
         self._apply_theme_live(self._editing_data)
+        self._update_unsaved_state()
 
     def _apply_theme_live(self, td: ThemeData) -> None:
         """Apply a theme for live preview."""
@@ -491,10 +634,7 @@ class ThemeEditorWidget(QWidget):
 
         self._editing_data.name = self._name_edit.text().strip() or "Untitled"
         # Collect colors from editor
-        for field_name, edit in self._color_edits.items():
-            val = edit.text().strip()
-            if val:
-                self._editing_data.colors[field_name] = val
+        self._editing_data.colors = self._collect_colors()
 
         save_theme_file(self._editing_data)
         self._saved_data = ThemeData(
@@ -511,10 +651,13 @@ class ThemeEditorWidget(QWidget):
         self.app.settings.custom_theme_base = self._editing_data.base
         self.app.save_settings()
 
-        # Update combo text in case name changed
-        idx = self._theme_combo.currentIndex()
+        # Update combo text in case name changed. Looked up by slug: when
+        # this runs from the "unsaved changes" prompt the list already points
+        # at the theme being switched to.
+        idx = self._theme_combo.findData(self._editing_data.slug)
         if idx >= 0:
             self._theme_combo.setItemText(idx, self._editing_data.name)
+        self._update_unsaved_state()
 
     def _on_save_as(self) -> None:
         """Save the current theme with a new name."""
@@ -541,11 +684,7 @@ class ThemeEditorWidget(QWidget):
             counter += 1
 
         # Collect colors from editor
-        colors = {}
-        for field_name, edit in self._color_edits.items():
-            val = edit.text().strip()
-            if val:
-                colors[field_name] = val
+        colors = self._collect_colors()
 
         base = self._editing_data.base if self._editing_data else "dark"
         new_td = ThemeData(
@@ -607,6 +746,8 @@ class ThemeEditorWidget(QWidget):
 
     def _on_import(self) -> None:
         """Import a theme from a JSON file."""
+        if not self.resolve_unsaved_changes():
+            return
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Import Theme",
@@ -643,11 +784,7 @@ class ThemeEditorWidget(QWidget):
             from pathlib import Path
 
             # Build a clean ThemeData for export
-            colors = {}
-            for field_name, edit in self._color_edits.items():
-                val = edit.text().strip()
-                if val:
-                    colors[field_name] = val
+            colors = self._collect_colors()
 
             export_td = ThemeData(
                 name=self._editing_data.name,
