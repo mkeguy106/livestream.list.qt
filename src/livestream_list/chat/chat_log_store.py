@@ -2,7 +2,10 @@
 
 import json
 import logging
+import os
 import time
+from collections.abc import Generator
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -12,6 +15,12 @@ from ..core.settings import ChatLoggingSettings, get_data_dir
 from .models import ChatMessage, ChatUser
 
 logger = logging.getLogger(__name__)
+
+# History is read from the end of the file in blocks of this size.
+_HISTORY_BLOCK_BYTES = 64 * 1024
+
+# Fields that must be text for a stored line to be shown as a message.
+_TEXT_FIELDS = ("id", "uid", "un", "dn", "t", "c", "sys", "rp", "rt")
 
 
 def _chat_log_dir() -> Path:
@@ -90,6 +99,47 @@ def _dict_to_msg(d: dict[str, Any]) -> ChatMessage:
         is_raid=bool(raid_count),
         raid_viewer_count=raid_count,
     )
+
+
+def _read_lines_reversed(path: Path) -> Generator[bytes, None, None]:
+    """Yield a file's lines last to first, reading backwards from its end.
+
+    The caller wants the last hundred lines of a day file that runs to tens
+    of megabytes for a busy channel, so only as much of the tail as it
+    consumes is read. Lines are split on the newline byte, which never occurs
+    inside a multi-byte UTF-8 character, so each line decodes on its own.
+    """
+    with path.open("rb") as f:
+        position = f.seek(0, os.SEEK_END)
+        # The start of a line whose beginning lies in a block not yet read.
+        partial = b""
+        while position > 0:
+            size = min(_HISTORY_BLOCK_BYTES, position)
+            position -= size
+            f.seek(position)
+            lines = (f.read(size) + partial).split(b"\n")
+            partial = lines[0]
+            yield from reversed(lines[1:])
+        yield partial
+
+
+def _parse_history_line(raw: bytes) -> ChatMessage | None:
+    """Turn one stored line into a message, or None if it is not one.
+
+    Whatever is wrong with a line (cut short, hand-edited, not an object, a
+    field of the wrong type, bad UTF-8) costs that line only.
+    """
+    try:
+        d = json.loads(raw.decode("utf-8"))
+        if not isinstance(d, dict):
+            return None
+        if any(not isinstance(d.get(field, ""), str) for field in _TEXT_FIELDS):
+            return None
+        if not isinstance(d.get("raid", 0), int):
+            return None
+        return _dict_to_msg(d)
+    except Exception:
+        return None
 
 
 def _msg_to_text(msg: ChatMessage) -> str:
@@ -233,18 +283,16 @@ class ChatLogWriter:
             if len(messages) >= max_lines:
                 break
             try:
-                lines = log_file.read_text(encoding="utf-8").strip().split("\n")
-                for line in reversed(lines):
-                    if len(messages) >= max_lines:
-                        break
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        d = json.loads(line)
-                        messages.append(_dict_to_msg(d))
-                    except (json.JSONDecodeError, KeyError):
-                        continue
+                with closing(_read_lines_reversed(log_file)) as lines:
+                    for raw in lines:
+                        if len(messages) >= max_lines:
+                            break
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        message = _parse_history_line(raw)
+                        if message is not None:
+                            messages.append(message)
             except Exception as e:
                 logger.warning(f"Failed to read log file {log_file}: {e}")
                 continue
