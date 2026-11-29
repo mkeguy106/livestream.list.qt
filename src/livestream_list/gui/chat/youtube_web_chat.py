@@ -23,6 +23,7 @@ from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 from ...core.models import Livestream
 from ...core.settings import get_data_dir
 from ...core.urls import open_url
+from ..safe_text import plain_tooltip, safe_link
 from ..theme import get_theme, is_dark_mode
 from .chat_widget import DismissibleBanner
 
@@ -449,6 +450,17 @@ def create_web_page(
     return page
 
 
+def route_banner_links(banner: DismissibleBanner) -> None:
+    """Open a banner's links through `open_url` rather than QDesktopServices.
+
+    `open_url` accepts http(s) only, whatever markup reached the label.
+    """
+    for label in banner.findChildren(QLabel):
+        if label.openExternalLinks():
+            label.setOpenExternalLinks(False)
+            label.linkActivated.connect(open_url)
+
+
 class YouTubeWebChatWidget(QWidget):
     """YouTube chat widget using an embedded web view.
 
@@ -484,11 +496,13 @@ class YouTubeWebChatWidget(QWidget):
         # Stream title banner
         self._title_banner = DismissibleBanner(clickable_links=True)
         self._title_banner.dismissed.connect(self._on_title_dismissed)
+        route_banner_links(self._title_banner)
         layout.addWidget(self._title_banner)
 
         # Socials banner
         self._socials_banner = DismissibleBanner(clickable_links=True)
         self._socials_banner.dismissed.connect(self._on_socials_dismissed)
+        route_banner_links(self._socials_banner)
         self._socials_banner.hide()
         layout.addWidget(self._socials_banner)
 
@@ -497,7 +511,7 @@ class YouTubeWebChatWidget(QWidget):
             # No active livestream or QWebEngine unavailable — show placeholder
             self._web_view = None
             self._chat_page = None
-            msg = "No active livestream" if not profile else "YouTube embedded chat unavailable"
+            msg = "YouTube embedded chat unavailable" if not profile else "No active livestream"
             placeholder = QLabel(msg)
             placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
             layout.addWidget(placeholder, 1)
@@ -623,7 +637,7 @@ class YouTubeWebChatWidget(QWidget):
                 )
 
             self._title_banner.setText(html_title)
-            self._title_banner.setToolTip(title)
+            self._title_banner.setToolTip(plain_tooltip(title))
             self._title_banner.show()
         else:
             self._title_banner.hide()
@@ -699,12 +713,13 @@ class YouTubeWebChatWidget(QWidget):
         for platform, url in self._socials.items():
             icon = social_icons.get(platform.lower(), "\U0001f517")
             label = platform.capitalize()
-            links.append(f'{icon} <a href="{url}">{label}</a>')
+            # Both come from the channel's profile: only http(s) becomes a link.
+            links.append(f"{icon} {safe_link(url, label)}")
 
         # Globe icon linking to channel page (always present)
         channel_url = self.livestream.channel_url if self.livestream else ""
         if channel_url:
-            links.append(f'\U0001f310 <a href="{channel_url}">Channel</a>')
+            links.append(f"\U0001f310 {safe_link(channel_url, 'Channel')}")
 
         if links:
             self._socials_banner.setText("  ".join(links))

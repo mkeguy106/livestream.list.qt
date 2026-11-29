@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from ...core.models import Livestream
 from ...core.settings import get_data_dir
+from ..safe_text import plain_tooltip, safe_link
 from ..theme import get_theme, is_dark_mode
 from .chat_widget import DismissibleBanner
 from .youtube_web_chat import (
@@ -22,6 +23,7 @@ from .youtube_web_chat import (
     connect_cookie_tracker,
     create_web_page,
     host_matches,
+    route_banner_links,
 )
 
 if TYPE_CHECKING:
@@ -405,11 +407,13 @@ class ChaturbateWebChatWidget(QWidget):
         # Stream title banner
         self._title_banner = DismissibleBanner(clickable_links=True)
         self._title_banner.dismissed.connect(self._on_title_dismissed)
+        route_banner_links(self._title_banner)
         layout.addWidget(self._title_banner)
 
         # Socials banner
         self._socials_banner = DismissibleBanner(clickable_links=True)
         self._socials_banner.dismissed.connect(self._on_socials_dismissed)
+        route_banner_links(self._socials_banner)
         self._socials_banner.hide()
         layout.addWidget(self._socials_banner)
 
@@ -690,7 +694,7 @@ class ChaturbateWebChatWidget(QWidget):
                 )
 
             self._title_banner.setText(html_title)
-            self._title_banner.setToolTip(title)
+            self._title_banner.setToolTip(plain_tooltip(title))
             self._title_banner.show()
         else:
             self._title_banner.hide()
@@ -755,12 +759,13 @@ class ChaturbateWebChatWidget(QWidget):
         for platform, url in self._socials.items():
             icon = social_icons.get(platform.lower(), "\U0001f517")
             label = platform.capitalize()
-            links.append(f'{icon} <a href="{url}">{label}</a>')
+            # Both come from the channel's profile: only http(s) becomes a link.
+            links.append(f"{icon} {safe_link(url, label)}")
 
         # Globe icon linking to channel page (always present)
         channel_url = self.livestream.channel_url if self.livestream else ""
         if channel_url:
-            links.append(f'\U0001f310 <a href="{channel_url}">Channel</a>')
+            links.append(f"\U0001f310 {safe_link(channel_url, 'Channel')}")
 
         if links:
             self._socials_banner.setText("  ".join(links))
