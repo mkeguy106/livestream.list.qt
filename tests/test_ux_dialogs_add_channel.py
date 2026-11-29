@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication, QDialog, QTabWidget
 
 from livestream_list.core import urls
@@ -128,6 +128,12 @@ def test_not_found_names_the_platform_and_admits_it_may_be_the_network() -> None
 # --- The dialog ----------------------------------------------------------------
 
 
+def _delete_closed_widgets() -> None:
+    """Really delete what deleteLater() queued: outside exec() nothing else does."""
+    QApplication.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 @pytest.fixture(scope="module")
 def qapp():
     app = QCoreApplication.instance()
@@ -208,7 +214,7 @@ def dialog(qapp, tmp_path, monkeypatch):
     yield dlg
     dlg.hide()
     dlg.deleteLater()
-    QApplication.processEvents()
+    _delete_closed_widgets()
     ThemeManager._settings = None
     ThemeManager.invalidate_cache()
 

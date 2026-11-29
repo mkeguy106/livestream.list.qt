@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QCoreApplication, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QApplication, QLabel
 
 from livestream_list.chat.auth import kick_auth
@@ -164,6 +164,12 @@ def test_kick_success_clears_an_earlier_failure(
 # --- Dialogs -------------------------------------------------------------------
 
 
+def _delete_closed_widgets() -> None:
+    """Really delete what deleteLater() queued: outside exec() nothing else does."""
+    QApplication.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 @pytest.fixture(scope="module")
 def qapp():
     app = QCoreApplication.instance()
@@ -204,7 +210,7 @@ def app(qapp, tmp_path, monkeypatch):
     for widget in QApplication.topLevelWidgets():
         widget.hide()
         widget.deleteLater()
-    QApplication.processEvents()
+    _delete_closed_widgets()
     ThemeManager._settings = None
     ThemeManager.invalidate_cache()
 
