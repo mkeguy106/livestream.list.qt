@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QResizeEvent
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from ...core.models import Livestream
 from ...core.settings import get_data_dir
@@ -187,6 +187,11 @@ _DISMISS_AGE_GATE_JS = """
 _ISOLATE_CHAT_JS = """
 (function() {
     try {
+    // Running twice on one document would stack a second MutationObserver and
+    // a second set of key handlers on top of the first.
+    if (document.documentElement.hasAttribute('data-llqt-isolated')) {
+        return JSON.stringify({status:'isolated', selector:'(already isolated)'});
+    }
     var oldStyle = document.getElementById('llqt-chat-iso');
     if (oldStyle) oldStyle.remove();
 
@@ -362,6 +367,7 @@ _ISOLATE_CHAT_JS = """
         });
     });
 
+    document.documentElement.setAttribute('data-llqt-isolated', '');
     return JSON.stringify({status:'isolated', selector:matchedSelector,
         id:chatEl.id||'', cls:(chatEl.className||'').toString().substring(0,80),
         children:childInfo});
@@ -370,6 +376,57 @@ _ISOLATE_CHAT_JS = """
     }
 })();
 """
+
+
+# Injected at DocumentCreation: covers the room page until the chat panel has
+# been isolated, so the full page (video, ads) never flashes up.
+_COVER_JS = (
+    "var h=location.hostname;"
+    "if(h==='chaturbate.com'||h.endsWith('.chaturbate.com')){"
+    "var c=document.createElement('div');c.id='llqt-cover';"
+    "c.style.cssText='position:fixed;top:0;left:0;width:100vw;height:100vh;"
+    "background:#1a1a2e;z-index:2147483647;display:flex;align-items:center;"
+    "justify-content:center;color:#888;font-size:13px;font-family:sans-serif';"
+    "c.textContent='Loading chat...';"
+    "document.documentElement.appendChild(c);"
+    "}"
+)
+
+# The isolation script removes the cover when it succeeds. Every other way out
+# has to remove it too, or the page says "Loading chat..." for good.
+_REMOVE_COVER_JS = "(function(){var c=document.getElementById('llqt-cover');if(c)c.remove();})();"
+
+_MAX_ISOLATION_ATTEMPTS = 5
+
+_MSG_LOAD_FAILED = "Chaturbate could not be loaded."
+_MSG_CHAT_NOT_FOUND = (
+    "The chat panel was not found on this page. "
+    "The site may be asking you to sign in or to confirm you are human."
+)
+_MSG_SETUP_FAILED = "The chat could not be set up on this page."
+_MSG_TIMEOUT = "The chat is taking a long time to load."
+
+
+def _parse_isolation_result(result: object) -> tuple[str, dict[str, Any]]:
+    """Reduce what the isolation script returned to (status, details).
+
+    Status is "isolated", "not_found", "no_result" (the script returned
+    nothing: the document was not ready, or went away) or "error".
+    """
+    if result is None:
+        return "no_result", {}
+    if not isinstance(result, str):
+        return "error", {"message": f"unexpected result type {type(result).__name__}"}
+    try:
+        data = json.loads(result)
+    except json.JSONDecodeError:
+        return "error", {"message": f"invalid JSON: {result[:200]}"}
+    if not isinstance(data, dict):
+        return "error", {"message": "result is not an object"}
+    status = data.get("status")
+    if status in ("isolated", "not_found", "error"):
+        return str(status), data
+    return "error", {"message": f"unknown status {status!r}"}
 
 
 class ChaturbateWebChatWidget(QWidget):
@@ -399,6 +456,10 @@ class ChaturbateWebChatWidget(QWidget):
         self._title_dismissed = False
         self._socials_dismissed = False
         self._isolation_attempts = 0
+        # Bumped whenever the current isolation chain is void (new document,
+        # reload, cleanup). Script results carry the value they started with,
+        # so one that arrives for an earlier document is recognised and dropped.
+        self._isolation_generation = 0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -417,11 +478,39 @@ class ChaturbateWebChatWidget(QWidget):
         self._socials_banner.hide()
         layout.addWidget(self._socials_banner)
 
+        # Shown above the page when the chat panel could not be isolated: says
+        # what happened and offers a reload, while the page itself stays
+        # usable (it may be a sign-in form or a "confirm you are human" check).
+        self._notice = QWidget(self)
+        notice_layout = QHBoxLayout(self._notice)
+        notice_layout.setContentsMargins(8, 6, 8, 6)
+        self._notice_label = QLabel(self._notice)
+        self._notice_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._notice_label.setWordWrap(True)
+        notice_layout.addWidget(self._notice_label, 1)
+        self._reload_button = QPushButton("Reload", self._notice)
+        self._reload_button.clicked.connect(self._reload_chat)
+        notice_layout.addWidget(self._reload_button)
+        self._notice.hide()
+        layout.addWidget(self._notice)
+
+        # Delay before each isolation attempt (the page needs time to build
+        # the chat panel). One timer, so a new load can cancel a pending try.
+        self._isolation_timer = QTimer(self)
+        self._isolation_timer.setSingleShot(True)
+        self._isolation_timer.timeout.connect(self._try_isolate_chat)
+
+        # Safety net for a load that never finishes at all.
+        self._isolation_timeout = QTimer(self)
+        self._isolation_timeout.setSingleShot(True)
+        self._isolation_timeout.setInterval(30_000)
+        self._isolation_timeout.timeout.connect(self._on_isolation_timeout)
+
+        self._loading_overlay: QLabel | None = None
         profile = _get_shared_profile()
         if not profile:
             self._web_view = None
             self._chat_page = None
-            self._loading_overlay = None
             placeholder = QLabel("Chaturbate embedded chat unavailable")
             placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
             layout.addWidget(placeholder, 1)
@@ -453,17 +542,7 @@ class ChaturbateWebChatWidget(QWidget):
             hide_script.setName("chaturbate-pre-isolate")
             hide_script.setWorldId(0)
             hide_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-            hide_script.setSourceCode(
-                "var h=location.hostname;"
-                "if(h==='chaturbate.com'||h.endsWith('.chaturbate.com')){"
-                "var c=document.createElement('div');c.id='llqt-cover';"
-                "c.style.cssText='position:fixed;top:0;left:0;width:100vw;height:100vh;"
-                "background:#1a1a2e;z-index:2147483647;display:flex;align-items:center;"
-                "justify-content:center;color:#888;font-size:13px;font-family:sans-serif';"
-                "c.textContent='Loading chat...';"
-                "document.documentElement.appendChild(c);"
-                "}"
-            )
+            hide_script.setSourceCode(_COVER_JS)
             page.scripts().insert(hide_script)
 
             self._web_view = QWebEngineView(self)
@@ -483,12 +562,6 @@ class ChaturbateWebChatWidget(QWidget):
                 "font-size:13px;font-family:sans-serif;"
             )
             self._loading_overlay.raise_()
-
-            # Safety timeout: force-remove overlay after 30s
-            self._isolation_timeout = QTimer(self)
-            self._isolation_timeout.setSingleShot(True)
-            self._isolation_timeout.setInterval(30_000)
-            self._isolation_timeout.timeout.connect(self._on_isolation_timeout)
 
             # Navigate to real URL after layout is established
             QTimer.singleShot(200, self._navigate_to_chat)
@@ -512,13 +585,18 @@ class ChaturbateWebChatWidget(QWidget):
         if self._loading_overlay and self._web_view:
             self._loading_overlay.setGeometry(self._web_view.geometry())
 
-    def _remove_loading_overlay(self) -> None:
-        """Remove the loading overlay and stop the safety timeout."""
+    def _show_loading_overlay(self) -> None:
+        """Cover the web view with "Loading chat..." again (for a reload)."""
+        if self._loading_overlay and self._web_view:
+            self._loading_overlay.setGeometry(self._web_view.geometry())
+            self._loading_overlay.show()
+            self._loading_overlay.raise_()
+
+    def _hide_loading_overlay(self) -> None:
+        """Hide the loading overlay and stop the safety timeout."""
         if self._loading_overlay:
-            self._loading_overlay.deleteLater()
-            self._loading_overlay = None
-        if hasattr(self, "_isolation_timeout"):
-            self._isolation_timeout.stop()
+            self._loading_overlay.hide()
+        self._isolation_timeout.stop()
 
     def _build_url(self) -> QUrl:
         """Build the Chaturbate room URL."""
@@ -528,8 +606,14 @@ class ChaturbateWebChatWidget(QWidget):
         """Navigate to the real Chaturbate URL after the widget is laid out."""
         if self._web_view:
             self._web_view.setUrl(self._build_url())
-            if hasattr(self, "_isolation_timeout"):
-                self._isolation_timeout.start()
+            self._isolation_timeout.start()
+
+    def _reload_chat(self) -> None:
+        """Load the room page again from scratch (the notice's Reload button)."""
+        self._end_isolation()
+        self._notice.hide()
+        self._show_loading_overlay()
+        self._navigate_to_chat()
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
         """Intercept Ctrl+scroll on the Chromium render widget to handle zoom."""
@@ -551,104 +635,123 @@ class ChaturbateWebChatWidget(QWidget):
             return True
         return super().eventFilter(obj, event)
 
+    def _end_isolation(self) -> None:
+        """Void whatever the current isolation chain still has scheduled."""
+        self._isolation_generation += 1
+        self._isolation_timer.stop()
+        self._isolation_attempts = 0
+
+    def _reveal_page(self, message: str) -> None:
+        """Uncover the page as it is and tell the user why the chat is not showing."""
+        if self._chat_page is not None:
+            self._chat_page.runJavaScript(_REMOVE_COVER_JS)
+        self._hide_loading_overlay()
+        self._notice_label.setText(message)
+        self._notice.show()
+
+    def _fail_isolation(self, message: str) -> None:
+        """Give up on isolating the chat in this document."""
+        self._end_isolation()
+        self._reveal_page(message)
+
     def _on_load_finished(self, ok: bool) -> None:
         """Handle page load completion."""
-        if not self._web_view:
+        if not self._web_view or self._chat_page is None:
             return
         page: Any = self._chat_page
         if not ok and page.take_rejected_navigation():
             # A link the page refused to follow also ends in loadFinished(False),
             # with the chat still on screen: that is not a failed load.
             return
+        # There is a new document now (or none). Tries and results still
+        # pending belong to the old one and must not touch this one.
+        self._end_isolation()
         if not host_matches(self._web_view.url().host(), _CHATURBATE_HOSTS):
             return  # Ignore loads of placeholder / error pages
         if not ok:
             logger.warning(f"Chaturbate page failed to load for {self.channel_key}")
+            self._reveal_page(_MSG_LOAD_FAILED)
             return
+        self._notice.hide()
         # Install event filter for Ctrl+scroll zoom on the Chromium render widget
         render_widget = self._web_view.focusProxy()
         if render_widget:
             render_widget.installEventFilter(self)
         # Start isolation: dismiss age gate first
-        self._isolation_attempts = 0
-        self._web_view.page().runJavaScript(_DISMISS_AGE_GATE_JS, 0, self._on_age_gate_result)
+        generation = self._isolation_generation
+        page.runJavaScript(
+            _DISMISS_AGE_GATE_JS, 0, lambda result: self._on_age_gate_result(generation, result)
+        )
 
-    def _on_age_gate_result(self, result: object) -> None:
+    def _on_age_gate_result(self, generation: int, result: object) -> None:
         """Handle age gate dismissal, then isolate chat."""
+        if generation != self._isolation_generation:
+            return
         logger.debug(f"Chaturbate age gate: {result}")
         # Wait for page to settle after age gate dismissal
-        delay = 3000 if result in ("clicked", "force_hidden") else 1500
-        QTimer.singleShot(delay, self._try_isolate_chat)
+        self._isolation_timer.start(3000 if result in ("clicked", "force_hidden") else 1500)
 
     def _on_isolation_timeout(self) -> None:
-        """Safety timeout: remove the loading overlay if isolation hasn't completed."""
-        if self._loading_overlay:
-            logger.warning("Chaturbate isolation timeout — removing loading overlay")
-            self._remove_loading_overlay()
+        """Safety timeout: the chat has not appeared 30s after navigating.
+
+        The page is uncovered and the notice shown, but an isolation chain
+        that is still running is left alone: if it succeeds after all, the
+        notice goes away again.
+        """
+        logger.warning("Chaturbate isolation timeout — uncovering the page")
+        self._reveal_page(_MSG_TIMEOUT)
 
     def _try_isolate_chat(self) -> None:
         """Inject JS to find and isolate the chat panel."""
-        if not self._web_view:
+        if self._chat_page is None:
             return
-        self._web_view.page().runJavaScript(_ISOLATE_CHAT_JS, 0, self._on_isolation_result)
+        generation = self._isolation_generation
+        self._chat_page.runJavaScript(
+            _ISOLATE_CHAT_JS, 0, lambda result: self._on_isolation_result(generation, result)
+        )
 
-    def _on_isolation_result(self, result: object) -> None:
+    def _on_isolation_result(self, generation: int, result: object) -> None:
         """Handle chat isolation result."""
-        if result is None:
-            logger.warning("Chat isolation: JS returned None (script error?)")
-            self._isolation_attempts += 1
-            if self._isolation_attempts < 5:
-                QTimer.singleShot(2000, self._try_isolate_chat)
+        if generation != self._isolation_generation:
             return
+        status, data = _parse_isolation_result(result)
 
-        if not isinstance(result, str):
-            logger.warning(f"Chat isolation: unexpected result type: {type(result)}")
-            return
-
-        try:
-            data = json.loads(result)
-        except json.JSONDecodeError:
-            logger.warning(f"Chat isolation: invalid JSON: {result[:200]}")
-            return
-
-        if data.get("status") == "error":
-            logger.warning(f"Chat isolation JS error: {data.get('message')}")
-            return
-
-        if data.get("status") == "isolated":
-            children = data.get("children", [])
+        if status == "isolated":
             logger.info(
                 f"Chaturbate chat isolated via '{data.get('selector')}' "
                 f"(#{data.get('id')}.{data.get('cls', '')}) "
-                f"children={children}"
+                f"children={data.get('children', [])}"
             )
-            self._remove_loading_overlay()
+            self._isolation_timer.stop()
+            self._hide_loading_overlay()
+            self._notice.hide()
             return
 
-        if data.get("status") == "not_found":
-            candidates = data.get("candidates", [])
+        if status in ("not_found", "no_result"):
+            # The page may simply not have built the chat panel yet.
             self._isolation_attempts += 1
-            logger.debug(
-                f"Chat not found (attempt {self._isolation_attempts}), candidates: {candidates}"
-            )
-            if self._isolation_attempts < 5:
-                QTimer.singleShot(2000, self._try_isolate_chat)
-            else:
-                logger.warning(
-                    f"Failed to isolate Chaturbate chat after "
-                    f"{self._isolation_attempts} attempts. "
-                    f"Last candidates: {candidates}"
+            attempts = self._isolation_attempts
+            if attempts < _MAX_ISOLATION_ATTEMPTS:
+                logger.debug(
+                    f"Chat isolation: {status} (attempt {attempts}), "
+                    f"candidates: {data.get('candidates', [])}"
                 )
-                if self._web_view:
-                    self._web_view.page().setHtml(
-                        '<html><body style="background:#1a1a2e;color:#888;'
-                        "display:flex;align-items:center;justify-content:center;"
-                        "height:100vh;margin:0;font-family:sans-serif;"
-                        'font-size:13px;text-align:center">'
-                        "Chat not available<br>(room may be offline)"
-                        "</body></html>"
-                    )
-                self._remove_loading_overlay()
+                self._isolation_timer.start(2000)
+                return
+            logger.warning(
+                f"Failed to isolate Chaturbate chat after {attempts} attempts ({status}). "
+                f"Last candidates: {data.get('candidates', [])}"
+            )
+            # Not found usually means this is not a room page at all (a
+            # sign-in form, a Cloudflare check). The page is left in place
+            # for the user rather than replaced with a guess at the reason.
+            self._fail_isolation(
+                _MSG_CHAT_NOT_FOUND if status == "not_found" else _MSG_SETUP_FAILED
+            )
+            return
+
+        logger.warning(f"Chat isolation failed: {data.get('message')}")
+        self._fail_isolation(_MSG_SETUP_FAILED)
 
     # --- Banner methods ---
 
@@ -775,7 +878,9 @@ class ChaturbateWebChatWidget(QWidget):
 
     def cleanup(self) -> None:
         self._title_refresh_timer.stop()
-        self._remove_loading_overlay()
+        self._end_isolation()
+        self._hide_loading_overlay()
+        self._notice.hide()
         if self._web_view:
             self._web_view.setUrl(QUrl("about:blank"))
 
