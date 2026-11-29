@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QResizeEvent
@@ -17,10 +17,19 @@ from ...core.models import Livestream
 from ...core.settings import get_data_dir
 from ..theme import get_theme, is_dark_mode
 from .chat_widget import DismissibleBanner
-from .youtube_web_chat import CookieTracker, connect_cookie_tracker, host_matches
+from .youtube_web_chat import (
+    CookieTracker,
+    connect_cookie_tracker,
+    create_web_page,
+    host_matches,
+)
 
 if TYPE_CHECKING:
-    from PySide6.QtWebEngineCore import QWebEngineProfile
+    from PySide6.QtWebEngineCore import (
+        QWebEngineProfile,
+        QWebEngineUrlRequestInfo,
+        QWebEngineUrlRequestInterceptor,
+    )
 
     from ...core.settings import BuiltinChatSettings
 
@@ -112,6 +121,47 @@ def clear_chaturbate_cookies() -> None:
     if profile is not None:
         profile.cookieStore().deleteAllCookies()
     _tracker.clear()
+
+
+# ---------------------------------------------------------------------------
+# The hidden video player
+# ---------------------------------------------------------------------------
+
+# HLS playlists and segments. The room page is loaded for its chat panel only;
+# without this its player, hidden by CSS but still running, streams the video a
+# second time next to the real player.
+_STREAM_MEDIA_SUFFIXES = (".m3u8", ".ts", ".m4s")
+
+
+def is_stream_media_request(is_media_resource: bool, path: str) -> bool:
+    """True for a request that only the room page's video player needs.
+
+    ``is_media_resource`` is Chromium's own classification (the source of a
+    ``<video>`` or ``<audio>`` element). HLS players fetch through script
+    instead, so playlists and segments are recognised by their extension.
+    """
+    return is_media_resource or path.lower().endswith(_STREAM_MEDIA_SUFFIXES)
+
+
+_media_blocker_class: type[Any] | None = None
+
+
+def _create_media_blocker(parent: QObject) -> QWebEngineUrlRequestInterceptor:
+    """Create the request interceptor that keeps a chat page from downloading video."""
+    global _media_blocker_class
+    if _media_blocker_class is None:
+        from PySide6.QtWebEngineCore import QWebEngineUrlRequestInfo as RequestInfo
+        from PySide6.QtWebEngineCore import QWebEngineUrlRequestInterceptor
+
+        class _MediaBlocker(QWebEngineUrlRequestInterceptor):
+            def interceptRequest(self, info: QWebEngineUrlRequestInfo) -> None:  # noqa: N802
+                is_media = info.resourceType() == RequestInfo.ResourceType.ResourceTypeMedia
+                if is_stream_media_request(is_media, info.requestUrl().path()):
+                    info.block(True)
+
+        _media_blocker_class = _MediaBlocker
+    blocker: QWebEngineUrlRequestInterceptor = _media_blocker_class(parent)
+    return blocker
 
 
 # Dismiss Chaturbate's age verification overlay
@@ -366,17 +416,32 @@ class ChaturbateWebChatWidget(QWidget):
         profile = _get_shared_profile()
         if not profile:
             self._web_view = None
+            self._chat_page = None
             self._loading_overlay = None
             placeholder = QLabel("Chaturbate embedded chat unavailable")
             placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
             layout.addWidget(placeholder, 1)
         else:
             from PySide6.QtGui import QColor
-            from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineScript
+            from PySide6.QtWebEngineCore import QWebEngineScript
             from PySide6.QtWebEngineWidgets import QWebEngineView
 
-            page = QWebEnginePage(profile, self)
+            # The page keeps the main frame on chaturbate.com and sends chat
+            # links (which all ask for a new window) to the system browser.
+            # Held on self so the Python side of the page (its navigation
+            # policy) lives exactly as long as the widget.
+            page = self._chat_page = create_web_page(
+                profile, self, allowed_hosts=_CHATURBATE_HOSTS, label="Chaturbate chat"
+            )
             page.setBackgroundColor(QColor("#1a1a2e"))
+            # Only the chat panel of the room page is shown. Its video player
+            # is hidden by CSS, not stopped: keep it silent and keep it from
+            # fetching the stream.
+            page.setAudioMuted(True)
+            # Held on self: Qt does not keep the Python object alive, and a
+            # collected interceptor silently stops intercepting.
+            self._media_blocker = _create_media_blocker(page)
+            page.setUrlRequestInterceptor(self._media_blocker)
 
             # Inject early-hide script as secondary fallback: hides page content
             # at DocumentCreation in case the overlay removal is slow.
@@ -385,7 +450,8 @@ class ChaturbateWebChatWidget(QWidget):
             hide_script.setWorldId(0)
             hide_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
             hide_script.setSourceCode(
-                "if(location.hostname&&location.hostname.indexOf('chaturbate.com')>=0){"
+                "var h=location.hostname;"
+                "if(h==='chaturbate.com'||h.endsWith('.chaturbate.com')){"
                 "var c=document.createElement('div');c.id='llqt-cover';"
                 "c.style.cssText='position:fixed;top:0;left:0;width:100vw;height:100vh;"
                 "background:#1a1a2e;z-index:2147483647;display:flex;align-items:center;"
@@ -485,8 +551,12 @@ class ChaturbateWebChatWidget(QWidget):
         """Handle page load completion."""
         if not self._web_view:
             return
-        url = self._web_view.url().toString()
-        if "chaturbate.com" not in url:
+        page: Any = self._chat_page
+        if not ok and page.take_rejected_navigation():
+            # A link the page refused to follow also ends in loadFinished(False),
+            # with the chat still on screen: that is not a failed load.
+            return
+        if not host_matches(self._web_view.url().host(), _CHATURBATE_HOSTS):
             return  # Ignore loads of placeholder / error pages
         if not ok:
             logger.warning(f"Chaturbate page failed to load for {self.channel_key}")

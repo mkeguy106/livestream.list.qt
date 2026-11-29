@@ -60,18 +60,26 @@ class _YouTubeLoginWindow(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        from ...chat.youtube_web_chat import _ensure_webengine, _get_shared_profile
+        from ...chat.youtube_web_chat import (
+            _ensure_webengine,
+            _get_shared_profile,
+            create_web_page,
+        )
 
         self._web_view = None
         if _ensure_webengine():
-            from PySide6.QtWebEngineCore import QWebEnginePage
             from PySide6.QtWebEngineWidgets import QWebEngineView
 
             profile = _get_shared_profile()
             if profile is not None:
-                page = QWebEnginePage(profile, self)
+                # No host restriction: a sign-in flow goes wherever the
+                # provider sends it. Links that ask for a new window (help,
+                # terms) open in the system browser instead of doing nothing.
+                self._page = create_web_page(
+                    profile, self, allowed_hosts=None, label="YouTube sign-in"
+                )
                 self._web_view = QWebEngineView(self)
-                self._web_view.setPage(page)
+                self._web_view.setPage(self._page)
                 self._web_view.urlChanged.connect(self._on_url_changed)
                 layout.addWidget(self._web_view)
 
@@ -148,17 +156,20 @@ class _ChaturbateLoginWindow(QWidget):
         layout.setSpacing(0)
 
         from ...chat.chaturbate_web_chat import _ensure_webengine, _get_shared_profile
+        from ...chat.youtube_web_chat import create_web_page
 
         self._web_view = None
         if _ensure_webengine():
-            from PySide6.QtWebEngineCore import QWebEnginePage
             from PySide6.QtWebEngineWidgets import QWebEngineView
 
             profile = _get_shared_profile()
             if profile is not None:
-                page = QWebEnginePage(profile, self)
+                # No host restriction (see _YouTubeLoginWindow).
+                self._page = create_web_page(
+                    profile, self, allowed_hosts=None, label="Chaturbate sign-in"
+                )
                 self._web_view = QWebEngineView(self)
-                self._web_view.setPage(page)
+                self._web_view.setPage(self._page)
                 self._web_view.urlChanged.connect(self._on_url_changed)
                 layout.addWidget(self._web_view)
 

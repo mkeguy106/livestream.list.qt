@@ -22,11 +22,12 @@ from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from ...core.models import Livestream
 from ...core.settings import get_data_dir
+from ...core.urls import open_url
 from ..theme import get_theme, is_dark_mode
 from .chat_widget import DismissibleBanner
 
 if TYPE_CHECKING:
-    from PySide6.QtWebEngineCore import QWebEngineProfile
+    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 
     from ...core.settings import BuiltinChatSettings
 
@@ -45,6 +46,11 @@ _shared_profile: QWebEngineProfile | None = None
 # The host the app talks to with the profile's cookies (InnerTube requests and
 # the chat page itself).
 _YOUTUBE_REQUEST_HOST = "www.youtube.com"
+
+# Hosts the chat view's main frame may visit. google.com is here because
+# YouTube bounces through accounts.google.com to refresh a session and through
+# consent.google.com in the EU; without them a signed-in chat would not load.
+_YOUTUBE_CHAT_HOSTS = ("youtube.com", "google.com")
 
 
 def _ensure_webengine() -> bool:
@@ -309,6 +315,140 @@ def clear_youtube_cookies() -> None:
     _tracker.clear()
 
 
+# ---------------------------------------------------------------------------
+# Web page: where an embedded view may navigate
+# ---------------------------------------------------------------------------
+
+NAV_ALLOW = "allow"
+NAV_EXTERNAL = "external"
+NAV_BLOCK = "block"
+
+# Non-web schemes the views load themselves: about:blank on cleanup, data: for
+# setHtml(), and Chromium's own error page.
+_INTERNAL_SCHEMES = frozenset({"about", "data", "chrome-error"})
+
+
+def navigation_verdict(
+    scheme: str, host: str, is_main_frame: bool, allowed_hosts: Iterable[str] | None
+) -> str:
+    """Decide what an embedded view does with a navigation request.
+
+    ``allowed_hosts`` is None for the sign-in windows, which must be free to
+    follow a login flow wherever it goes. A chat view keeps its main frame on
+    the hosts it needs: anything else on the web belongs in the user's browser,
+    not inside a view that carries their logged-in session, and anything that
+    is not the web at all (``file:``, custom schemes) is dropped.
+    """
+    if not is_main_frame or allowed_hosts is None:
+        return NAV_ALLOW
+    scheme = scheme.lower()
+    if scheme in ("http", "https"):
+        return NAV_ALLOW if host_matches(host, allowed_hosts) else NAV_EXTERNAL
+    if scheme in _INTERNAL_SCHEMES:
+        return NAV_ALLOW
+    return NAV_BLOCK
+
+
+_web_page_class: type[Any] | None = None
+
+
+def _get_web_page_class() -> type[Any]:
+    """Build the QWebEnginePage subclass on first use (QWebEngine imports are deferred)."""
+    global _web_page_class
+    if _web_page_class is not None:
+        return _web_page_class
+
+    from PySide6.QtWebEngineCore import QWebEngineNewWindowRequest, QWebEnginePage
+
+    class _WebChatPage(QWebEnginePage):
+        def __init__(
+            self,
+            profile: QWebEngineProfile,
+            parent: QObject | None,
+            allowed_hosts: tuple[str, ...] | None,
+            label: str,
+        ) -> None:
+            super().__init__(profile, parent)
+            self._allowed_hosts = allowed_hosts
+            self._label = label
+            self._rejected_navigation = False
+            # One hand-off to the system browser per page load. Chromium
+            # reports script navigations as link clicks, so the two cannot be
+            # told apart, and a page must not be able to open tab after tab.
+            self._external_opens_left = 1
+            self.newWindowRequested.connect(self._on_new_window_requested)
+
+        def acceptNavigationRequest(  # noqa: N802
+            self,
+            url: QUrl | str,
+            type: QWebEnginePage.NavigationType,  # noqa: A002
+            isMainFrame: bool,  # noqa: N803
+        ) -> bool:
+            url = QUrl(url)
+            verdict = navigation_verdict(url.scheme(), url.host(), isMainFrame, self._allowed_hosts)
+            if verdict == NAV_ALLOW:
+                if isMainFrame:
+                    self._rejected_navigation = False
+                    self._external_opens_left = 1
+                return True
+
+            self._rejected_navigation = True
+            if verdict == NAV_EXTERNAL and self._external_opens_left > 0:
+                self._external_opens_left -= 1
+                logger.info("%s: opening %s in the system browser", self._label, url.host())
+                open_url(url.toString())
+            else:
+                logger.warning(
+                    "%s: blocked navigation to %s://%s",
+                    self._label,
+                    url.scheme(),
+                    url.host(),
+                )
+            return False
+
+        def take_rejected_navigation(self) -> bool:
+            """True once after a main-frame navigation was refused.
+
+            Qt reports a refused navigation as ``loadFinished(False)`` although
+            the page on screen is untouched; the views use this to tell that
+            apart from a load that really failed.
+            """
+            rejected = self._rejected_navigation
+            self._rejected_navigation = False
+            return rejected
+
+        def _on_new_window_requested(self, request: QWebEngineNewWindowRequest) -> None:
+            # Every link in YouTube and Chaturbate chat asks for a new window.
+            # There are no in-app tabs, so it goes to the system browser, but
+            # only for a real click: pages also open windows on their own
+            # (pop-unders, ads), and those must not reach the user's browser.
+            url = request.requestedUrl()
+            if not request.isUserInitiated():
+                logger.info("%s: ignored a pop-up to %s", self._label, url.host())
+                return
+            open_url(url.toString())
+
+    _web_page_class = _WebChatPage
+    return _WebChatPage
+
+
+def create_web_page(
+    profile: QWebEngineProfile,
+    parent: QObject | None,
+    *,
+    allowed_hosts: tuple[str, ...] | None,
+    label: str,
+) -> QWebEnginePage:
+    """Create the page for an embedded view.
+
+    Links that ask for a new window open in the system browser. With
+    ``allowed_hosts`` set, the main frame is also confined to those hosts (see
+    `navigation_verdict`); pass None for a sign-in window.
+    """
+    page: QWebEnginePage = _get_web_page_class()(profile, parent, allowed_hosts, label)
+    return page
+
+
 class YouTubeWebChatWidget(QWidget):
     """YouTube chat widget using an embedded web view.
 
@@ -356,18 +496,24 @@ class YouTubeWebChatWidget(QWidget):
         if not livestream.video_id or not profile:
             # No active livestream or QWebEngine unavailable — show placeholder
             self._web_view = None
+            self._chat_page = None
             msg = "No active livestream" if not profile else "YouTube embedded chat unavailable"
             placeholder = QLabel(msg)
             placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
             layout.addWidget(placeholder, 1)
         else:
-            from PySide6.QtWebEngineCore import QWebEnginePage
             from PySide6.QtWebEngineWidgets import QWebEngineView
 
-            # Create web view with shared persistent profile
-            page = QWebEnginePage(profile, self)
+            # Create web view with shared persistent profile. The page keeps
+            # the main frame on YouTube/Google and sends chat links (which all
+            # ask for a new window) to the system browser.
+            # Held on self so the Python side of the page (its navigation
+            # policy) lives exactly as long as the widget.
+            self._chat_page = create_web_page(
+                profile, self, allowed_hosts=_YOUTUBE_CHAT_HOSTS, label="YouTube chat"
+            )
             self._web_view = QWebEngineView(self)
-            self._web_view.setPage(page)
+            self._web_view.setPage(self._chat_page)
             self._web_view.setUrl(self._build_url())
             self._web_view.loadFinished.connect(self._on_load_finished)
             layout.addWidget(self._web_view, 1)
@@ -416,6 +562,11 @@ class YouTubeWebChatWidget(QWidget):
     def _on_load_finished(self, ok: bool) -> None:
         """Handle page load completion."""
         if not ok:
+            # A link the page refused to follow also ends in loadFinished(False),
+            # with the chat still on screen: that is not a failed load.
+            page: Any = self._chat_page
+            if page is not None and page.take_rejected_navigation():
+                return
             logger.warning(f"YouTube chat failed to load for {self.channel_key}")
             return
         # Install event filter on the Chromium render widget (exists only after first load)
