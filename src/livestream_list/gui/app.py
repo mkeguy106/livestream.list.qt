@@ -605,7 +605,6 @@ class Application(QApplication):
                 on_complete()
             if error_msg:
                 self.refresh_error.emit(error_msg)
-            self._start_queued_refresh()
 
         worker = AsyncWorker(refresh, monitor, parent=self)
         worker.finished.connect(on_finished)
@@ -613,6 +612,10 @@ class Application(QApplication):
         if on_progress:
             worker.progress.connect(on_progress)
         self._track_worker(worker)
+        # A queued refresh waits for this thread to end, not just for its
+        # result: after reporting, the worker is still closing the API
+        # sessions the next refresh would be opening.
+        worker.on_thread_finished(lambda _worker: self._start_queued_refresh())
         worker.start()
 
     def _start_queued_refresh(self) -> None:

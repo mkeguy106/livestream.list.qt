@@ -64,9 +64,12 @@ class FakeMonitor:
         self.saves = 0
         self.session_resets = 0
         self.session_closes = 0
+        self.close_seconds = 0.0
+        self.on_refresh_start = lambda: None
 
     async def refresh(self) -> None:
         self.refreshes += 1
+        self.on_refresh_start()
         await asyncio.sleep(self.refresh_seconds)
         if self.refresh_error:
             raise self.refresh_error
@@ -83,6 +86,7 @@ class FakeMonitor:
 
     async def close_all_sessions(self) -> None:
         self.session_closes += 1
+        await asyncio.sleep(self.close_seconds)
 
 
 class Shell(QObject):
@@ -278,6 +282,24 @@ def test_manual_refresh_during_a_refresh_runs_one_more_afterwards(shell):
 
     assert shell.events == ["first", "second", "third"]
     assert shell.monitor.refreshes == 2
+
+
+def test_queued_refresh_waits_for_the_previous_worker_thread_to_end(shell):
+    # After reporting its result a refresh worker is still closing the API
+    # sessions. Starting the follow-up at that moment would have the two
+    # threads resetting and opening the same clients' sessions at once.
+    shell.monitor.refresh_seconds = 0.05
+    shell.monitor.close_seconds = 0.2
+    running_at_start: list[int] = []
+    shell.monitor.on_refresh_start = lambda: running_at_start.append(
+        sum(1 for worker in shell.worker_children() if worker.isRunning())
+    )
+
+    shell.refresh()
+    shell.refresh()
+    pump_until(lambda: shell.monitor.refreshes == 2 and not shell._active_workers)
+
+    assert running_at_start == [1, 1]
 
 
 def test_timed_refresh_during_a_refresh_is_still_dropped(shell):
