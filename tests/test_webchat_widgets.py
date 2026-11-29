@@ -71,6 +71,11 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[object]:
         return True
 
     monkeypatch.setattr(youtube_web_chat, "open_url", fake_open)
+    # The banners are chat_widget's DismissibleBanner, which opens its own
+    # links, so that is the name a banner click actually goes through.
+    from livestream_list.gui.chat import chat_widget
+
+    monkeypatch.setattr(chat_widget, "open_url", fake_open)
     return urls
 
 

@@ -501,6 +501,21 @@ def test_exempt_users_are_not_locked_by_slow_mode(chat_env: Any, badge: str) -> 
     assert not widget._slow_mode_timer.isActive()
 
 
+def test_exemption_learned_from_a_late_echo_lifts_the_lock(chat_env: Any) -> None:
+    """The echo arrives after the send is confirmed, not during message_sent."""
+    widget = make_widget()
+    widget.update_room_state(ChatRoomState(slow=30))
+    widget._input.setText("hello")
+    widget._on_send()
+    assert not widget._input.isEnabled()
+
+    widget.add_messages(
+        [make_message("hello", msg_id="echo", user_id="self", name="Me", badges=["moderator"])]
+    )
+    assert widget._input.isEnabled()
+    assert not widget._slow_mode_timer.isActive()
+
+
 def test_subscribers_are_still_locked_by_slow_mode(chat_env: Any) -> None:
     widget = make_widget()
     widget.update_room_state(ChatRoomState(slow=30))

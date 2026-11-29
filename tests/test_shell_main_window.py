@@ -710,6 +710,7 @@ def test_quitting_with_a_console_open_neither_blocks_nor_keeps_the_window():
         stderr=subprocess.STDOUT,
     )
     try:
+        app.settings.streamlink.show_console = True
         window.attach_console(stream, process)
         pump(400)
         console = window._console_windows["twitch:chan1"]
@@ -739,6 +740,7 @@ def test_stopping_a_stream_closes_its_console():
         stderr=subprocess.STDOUT,
     )
     try:
+        app.settings.streamlink.show_console = True
         window.attach_console(stream, process)
         pump(100)
         console = window._console_windows["twitch:chan1"]
@@ -762,6 +764,7 @@ def test_closing_a_console_by_hand_forgets_it():
         stderr=subprocess.STDOUT,
     )
     try:
+        app.settings.streamlink.show_console = True
         window.attach_console(stream, process)
         pump(100)
 

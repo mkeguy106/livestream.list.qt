@@ -1307,6 +1307,11 @@ class ChatWidget(QWidget, ChatSearchMixin):
                 self._slow_mode_exempt = any(
                     badge.name in _SLOW_MODE_EXEMPT_BADGES for badge in msg.user.badges
                 )
+        # The echo is shown once the connection confirms the send, so it can
+        # arrive after the countdown for that send has started. Finding out
+        # only now that slow mode does not apply to us, lift the lock.
+        if self._slow_mode_exempt and self._slow_mode_timer.isActive():
+            self._restore_input_after_slow_mode()
 
         # Hide the "Waiting for messages" indicator on first message
         if self._connecting_label.isVisible():
@@ -1801,9 +1806,9 @@ class ChatWidget(QWidget, ChatSearchMixin):
         self._input.clear()
         self._input._corrected_words.clear()
         self._cancel_reply()
-        # Start slow mode countdown if active. The local echo of this message
-        # has already come back through add_messages() by now (Twitch), so
-        # _slow_mode_exempt reflects the badges we hold in this channel.
+        # Start slow mode countdown if active. _slow_mode_exempt reflects the
+        # badges seen on our earlier messages here; for the first one the echo
+        # has not arrived yet, and add_messages() lifts the lock when it does.
         if self._room_state and self._room_state.slow > 0 and not self._slow_mode_exempt:
             self._start_slow_mode_countdown(self._room_state.slow)
 

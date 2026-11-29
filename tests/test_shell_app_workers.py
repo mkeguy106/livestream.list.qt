@@ -442,6 +442,7 @@ def test_launch_without_a_window_still_drains_the_console_pipe(shell):
         [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     )
     shell.streamlink = SimpleNamespace(launch=lambda livestream: process)
+    shell.settings.streamlink.show_console = True
     try:
         shell._launch_stream(SimpleNamespace(stream_key="twitch:x"))
 
@@ -455,11 +456,27 @@ def test_launch_hands_the_console_to_the_window_when_there_is_one(shell):
     attached = []
     shell.streamlink = SimpleNamespace(launch=lambda livestream: process)
     shell.main_window = SimpleNamespace(attach_console=lambda ls, proc: attached.append(proc))
+    shell.settings.streamlink.show_console = True
     stream = SimpleNamespace(stream_key="twitch:x")
 
     shell._launch_stream(stream)
 
     assert attached == [process]
+
+
+def test_launch_with_the_console_off_leaves_the_pipe_to_the_launcher(shell):
+    # With the console off the launcher still pipes streamlink's output, to
+    # read it itself and explain a failed launch. Attaching a console there
+    # would open a window nobody asked for and race the launcher for lines.
+    process = SimpleNamespace(stdout=object())
+    attached = []
+    shell.streamlink = SimpleNamespace(launch=lambda livestream: process)
+    shell.main_window = SimpleNamespace(attach_console=lambda ls, proc: attached.append(proc))
+    shell.settings.streamlink.show_console = False
+
+    shell._launch_stream(SimpleNamespace(stream_key="twitch:x"))
+
+    assert attached == []
 
 
 def test_launch_without_a_console_pipe_attaches_nothing(shell):

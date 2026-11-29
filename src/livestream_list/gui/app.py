@@ -722,6 +722,10 @@ class Application(QApplication):
         process = self.streamlink.launch(livestream)
         if process is None or process.stdout is None:
             return
+        if not self.settings.streamlink.show_console:
+            # The launcher is reading the output itself (to explain a failed
+            # launch); a second reader would steal lines from it.
+            return
         window = self.main_window
         if window is not None:
             window.attach_console(livestream, process)

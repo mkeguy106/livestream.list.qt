@@ -1218,8 +1218,12 @@ class MainWindow(QMainWindow):
         streamlink blocks on write and playback stalls. Reading therefore
         starts here, at once and on its own thread, whatever happens to the
         console window that shows it.
+
+        With the console disabled the pipe may still exist: the launcher then
+        reads streamlink's output itself to explain a failed launch. A second
+        reader would steal lines from it, so the setting decides, not the pipe.
         """
-        if process.stdout is None:
+        if process.stdout is None or not self.app.settings.streamlink.show_console:
             return
         from .streamlink_console import ProcessOutputReader
 
