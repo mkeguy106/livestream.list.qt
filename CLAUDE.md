@@ -81,6 +81,7 @@ pytest tests/test_file.py::test_name -v
 - Target: Python 3.10
 - Selected rules: `E`, `F`, `I`, `N`, `W`, `UP`
 - pytest uses `asyncio_mode = "auto"` (no `@pytest.mark.asyncio` needed)
+- Widget tests run offscreen (`QT_QPA_PLATFORM=offscreen`). `tests/conftest.py` collects garbage between tests: a widget a test showed and dropped is otherwise freed whenever the cyclic collector next runs, and if that is in the middle of Qt painting it during a later test the process segfaults in `QPainter`. Tests that can reach a browser, a player or a notification must stub the launcher (see the `webbrowser.open()` pitfall)
 - Build system: hatchling + hatch-vcs (version derived from git tags)
 
 ### Mypy Configuration
@@ -347,6 +348,21 @@ Platform detection is centralized in `core/platform.py` (`IS_WINDOWS`, `IS_LINUX
 | `gui/dialogs/preferences/general_tab.py` | Hides "notify-send" notification backend option |
 
 **Distribution**: PyInstaller `--onedir` build, wrapped by Inno Setup `.exe` installer. Bundles `yt-dlp.exe`. Users install streamlink and mpv separately.
+
+## Interface Text and Dialogs
+
+The app is meant to be learnable without the wiki. When adding or changing anything the user reads:
+
+- **One vocabulary.** "Log in" / "Log out" (verbs; status "Logged in as <name>" / "Not logged in"), "Preferences..." for the settings dialog, "Auto-play", "Selection Mode", "channel" for a list entry and "stream" only for a live broadcast, "Move to Trash" for the restorable removal and "Delete Permanently" for the other. Menu items that open a dialog end in "...".
+- **Platform names** come from `platform.label` on `StreamPlatform` ("YouTube"), never `value.title()` or the raw value.
+- **Message boxes** say what happened and then what the user can do, as plain text, with buttons that name their action. Use `ask()` and `tell()` in `gui/main_window.py`: they set `PlainText` (message texts carry channel names and error strings) and treat Escape as cancel. A raw exception is never the whole message; put a sentence first and the technical reason after it.
+- **A failure the user caused or can fix is shown, not only logged**: a missing streamlink or player (`StreamlinkLauncher.preflight()` / `last_error`), a failed refresh, a login that was denied or timed out, an import that added nothing.
+- **A control that cannot have an effect is disabled, with a line saying why** (a child of an unchecked option, recording without a folder, a feature that needs a login). `set_row_enabled()` and `note_label()` in `gui/dialogs/preferences/form_utils.py` are the helpers.
+- **Colours in dialogs come from the theme**: `set_tone()`, `follow_theme()` and `themed_link()` in `gui/dialogs/themed.py`, never `color: green` or `gray`. Hints use `text_secondary`; `text_muted` falls below 4.5:1 on the Nord, Monokai and Solarized themes.
+- **Do not reassign existing keyboard shortcuts.** `tests/test_ux_main_window.py` and `tests/test_ux_chat_window.py` pin the current set.
+- **Icon-only buttons need a tooltip that explains the effect and an accessible name**, and the tooltip follows the state (favourite on/off, play/stop).
+
+The chat window opens Preferences on the Accounts tab by position (`PREFERENCES_ACCOUNTS_TAB` in `gui/chat/chat_window.py`); a test fails if the tab order changes.
 
 ## Known Pitfalls
 
