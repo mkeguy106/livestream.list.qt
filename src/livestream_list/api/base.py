@@ -37,10 +37,26 @@ async def safe_json(resp: aiohttp.ClientResponse) -> dict[str, Any] | list[Any] 
         return None
 
 
+def describe_error(error: BaseException) -> str:
+    """Text for Livestream.error_message; never empty.
+
+    str() of a bare asyncio.TimeoutError is "", and an empty error_message
+    reads as "no error", which would record the failed poll as a real offline.
+    """
+    return str(error) or type(error).__name__
+
+
 # Retry configuration
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_BASE_DELAY = 1.0  # seconds
 DEFAULT_MAX_DELAY = 10.0  # seconds
+
+# Retries are for one flaky request, not for a platform that is down. Once this
+# many operations in a row have used up every retry, later ones get a single
+# attempt until something succeeds. Without it each channel of a dead platform
+# sleeps 1+2+4s holding its concurrency slot (about 70s per 100 Kick channels),
+# and the refresh waits on every platform.
+RETRY_EXHAUSTED_LIMIT = 3
 
 T = TypeVar("T")
 
@@ -60,6 +76,8 @@ class BaseApiClient(ABC):
         # An explicitly injected session (tests). Takes precedence when set, and
         # is never closed or dropped by this class.
         self._session: aiohttp.ClientSession | None = None
+        # Operations in a row that failed every retry (see RETRY_EXHAUSTED_LIMIT).
+        self._retries_exhausted_in_a_row = 0
 
     @property
     @abstractmethod
@@ -154,9 +172,14 @@ class BaseApiClient(ABC):
         """
         last_exception = None
 
+        if self._retries_exhausted_in_a_row >= RETRY_EXHAUSTED_LIMIT:
+            max_retries = 0
+
         for attempt in range(max_retries + 1):
             try:
-                return await operation()
+                result = await operation()
+                self._retries_exhausted_in_a_row = 0
+                return result
             except retryable_exceptions as e:
                 last_exception = e
 
@@ -169,6 +192,7 @@ class BaseApiClient(ABC):
                     )
                     await asyncio.sleep(delay)
                 else:
+                    self._retries_exhausted_in_a_row += 1
                     logger.error(
                         f"{self.name}: All {max_retries + 1} attempts failed. Last error: {e}"
                     )
@@ -229,6 +253,14 @@ class BaseApiClient(ABC):
     async def authorize(self) -> bool:
         """Authorize the client. Returns True on success."""
         ...
+
+    async def ready_for_status(self) -> bool:
+        """Whether get_livestreams() can be attempted.
+
+        By default the client must be authorized, or able to authorize itself.
+        Clients whose live-status lookups need no credentials override this.
+        """
+        return await self.is_authorized() or await self.authorize()
 
     @abstractmethod
     async def get_channel_info(self, channel_id: str) -> Channel | None:
