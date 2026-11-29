@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QResizeEvent
@@ -17,6 +17,7 @@ from ...core.models import Livestream
 from ...core.settings import get_data_dir
 from ..theme import get_theme, is_dark_mode
 from .chat_widget import DismissibleBanner
+from .youtube_web_chat import CookieTracker, connect_cookie_tracker, host_matches
 
 if TYPE_CHECKING:
     from PySide6.QtWebEngineCore import QWebEngineProfile
@@ -34,10 +35,22 @@ _chaturbate_webengine_available: bool | None = None
 # Shared persistent profile (singleton) — separate from YouTube's
 _chaturbate_profile: QWebEngineProfile | None = None
 
-# Persistent cookie tracker for Chaturbate
-_tracked_cookies: dict[str, str] = {}  # name -> value
+# The site's hosts, matched exactly or by dot-suffix (never by substring).
+_CHATURBATE_HOSTS = ("chaturbate.com",)
+
+
+def _is_chaturbate_cookie(domain: str) -> bool:
+    return host_matches(domain, _CHATURBATE_HOSTS)
+
+
+def _chaturbate_cookie_db() -> Path:
+    return Path(get_data_dir() / "webengine_chaturbate" / "Cookies")
+
+
+# Cookie rotation (cookieRemoved, then cookieAdded) must not lose the session;
+# CookieTracker's removal grace period is what guarantees that.
+_tracker = CookieTracker(_is_chaturbate_cookie, "sessionid", _chaturbate_cookie_db)
 _tracker_connected: bool = False
-_force_logged_out: bool = False
 
 
 def _ensure_webengine() -> bool:
@@ -54,30 +67,6 @@ def _ensure_webengine() -> bool:
         logger.warning("QWebEngine not available — Chaturbate embedded chat disabled")
         _chaturbate_webengine_available = False
     return _chaturbate_webengine_available
-
-
-def _on_cookie_added(cookie: Any) -> None:
-    """Track Chaturbate cookies as they're added to the profile."""
-    global _force_logged_out
-    domain = cookie.domain()
-    name = cookie.name().data().decode()
-    if "chaturbate.com" in domain:
-        value = cookie.value().data().decode()
-        _tracked_cookies[name] = value
-        if name == "sessionid":
-            _force_logged_out = False
-
-
-def _on_cookie_removed(cookie: Any) -> None:
-    """Track Chaturbate cookie removals.
-
-    We intentionally do NOT remove from _tracked_cookies here.
-    QWebEngine fires cookieRemoved when rotating/refreshing cookies
-    (remove old → add new), which would cause the API client to lose
-    cookies between refresh cycles. Cookies are only cleared on
-    explicit logout via clear_chaturbate_cookies().
-    """
-    pass
 
 
 def _get_shared_profile() -> QWebEngineProfile | None:
@@ -99,69 +88,30 @@ def _get_shared_profile() -> QWebEngineProfile | None:
 
     if not _tracker_connected:
         _tracker_connected = True
-        store = _chaturbate_profile.cookieStore()
-        store.cookieAdded.connect(_on_cookie_added)
-        store.cookieRemoved.connect(_on_cookie_removed)
-        store.loadAllCookies()
+        connect_cookie_tracker(_chaturbate_profile, _tracker)
 
     return _chaturbate_profile
 
 
-def _read_cookies_from_db() -> dict[str, str]:
-    """Read Chaturbate cookies directly from the Chromium SQLite database."""
-    import sqlite3
-
-    db_path = Path(get_data_dir() / "webengine_chaturbate" / "Cookies")
-    if not db_path.exists():
-        return {}
-
-    cookies: dict[str, str] = {}
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        cursor = conn.execute(
-            "SELECT name, value FROM cookies WHERE host_key LIKE '%chaturbate.com'"
-        )
-        for name, value in cursor:
-            cookies[name] = value
-        conn.close()
-    except Exception as e:
-        logger.debug(f"Could not read Chaturbate cookie DB: {e}")
-    return cookies
-
-
-def _get_all_cookies() -> dict[str, str]:
-    """Get Chaturbate cookies from all sources."""
-    cookies = _read_cookies_from_db()
-    cookies.update(_tracked_cookies)
-    return cookies
-
-
 def get_chaturbate_cookie_string() -> str:
-    """Extract Chaturbate cookies as 'name=value; ...' string."""
-    cookies = _get_all_cookies()
-    if not cookies:
-        return ""
-    return "; ".join(f"{name}={value}" for name, value in cookies.items())
+    """Extract Chaturbate cookies as 'name=value; ...' string.
+
+    Empty once the user has logged out.
+    """
+    return _tracker.cookie_string()
 
 
 def has_chaturbate_login() -> bool:
     """Check if the Chaturbate profile has auth cookies (sessionid present)."""
-    if _force_logged_out:
-        return False
-    if "sessionid" in _tracked_cookies:
-        return True
-    cookies = _read_cookies_from_db()
-    return "sessionid" in cookies
+    return _tracker.has_session()
 
 
 def clear_chaturbate_cookies() -> None:
     """Clear all cookies from the shared Chaturbate profile."""
-    global _force_logged_out
     profile = _get_shared_profile()
     if profile is not None:
         profile.cookieStore().deleteAllCookies()
-    _tracked_cookies.clear()
-    _force_logged_out = True
+    _tracker.clear()
 
 
 # Dismiss Chaturbate's age verification overlay

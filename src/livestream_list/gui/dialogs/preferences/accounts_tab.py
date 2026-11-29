@@ -31,6 +31,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Older versions stored this literal as the Chaturbate username on sign-in. It
+# is still in existing settings files, and must not be shown as a name.
+_LEGACY_CB_LOGIN_PLACEHOLDER = "(logged in)"
+
 # Persistent login window — never destroyed, only hidden.
 # Destroying QWebEngineView on Wayland corrupts the focus state (QTBUG-73321).
 _login_window: _YouTubeLoginWindow | None = None
@@ -415,7 +419,7 @@ class AccountsTab(QScrollArea):
 
         if is_logged_in:
             login = self.app.settings.chaturbate.login_name
-            if login:
+            if login and login != _LEGACY_CB_LOGIN_PLACEHOLDER:
                 self.cb_status.setText(f"Status: Logged in as {login}")
             else:
                 self.cb_status.setText("Status: Logged in")
@@ -626,8 +630,7 @@ class AccountsTab(QScrollArea):
         self.window().activateWindow()
         self.window().raise_()
         if success:
-            # Try to detect the logged-in username from cookies
-            self._detect_cb_username()
+            self._forget_cb_placeholder_name()
             self._update_cb_status()
             self._update_account_buttons()
             QMessageBox.information(
@@ -636,20 +639,14 @@ class AccountsTab(QScrollArea):
                 "Successfully signed in to Chaturbate.",
             )
 
-    def _detect_cb_username(self) -> None:
-        """Detect the Chaturbate username from cookies after login."""
-        from ...chat.chaturbate_web_chat import _get_all_cookies
+    def _forget_cb_placeholder_name(self) -> None:
+        """Drop the "(logged in)" stand-in that older versions saved as the username.
 
-        cookies = _get_all_cookies()
-        # Chaturbate stores username in various cookies
-        for name in ("csrftoken", "sessionid"):
-            if name in cookies:
-                # sessionid exists means we're logged in, but doesn't contain username
-                pass
-        # The username is not directly in cookies; we'll detect it via API later
-        # For now, mark as logged in without a specific username
-        if "sessionid" in cookies:
-            self.app.settings.chaturbate.login_name = "(logged in)"
+        The site's cookies do not carry the account name, so there is no name
+        to show; the status line says "Logged in" without one.
+        """
+        if self.app.settings.chaturbate.login_name == _LEGACY_CB_LOGIN_PLACEHOLDER:
+            self.app.settings.chaturbate.login_name = ""
             self.app.save_settings()
 
     def _on_cb_import_follows(self) -> None:

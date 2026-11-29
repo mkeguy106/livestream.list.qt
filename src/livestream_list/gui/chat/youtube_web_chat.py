@@ -1,10 +1,19 @@
-"""YouTube chat widget using embedded QWebEngineView."""
+"""YouTube chat widget using embedded QWebEngineView.
+
+Also home to the pieces every embedded web chat shares (the Chaturbate widget
+and the sign-in windows import them from here): host matching, the cookie
+tracker and the page class that decides where navigations may go.
+"""
 
 from __future__ import annotations
 
 import html
 import logging
 import re
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +42,10 @@ _webengine_available: bool | None = None
 # Shared persistent profile (singleton)
 _shared_profile: QWebEngineProfile | None = None
 
+# The host the app talks to with the profile's cookies (InnerTube requests and
+# the chat page itself).
+_YOUTUBE_REQUEST_HOST = "www.youtube.com"
+
 
 def _ensure_webengine() -> bool:
     """Lazily import QWebEngine modules. Returns True if available."""
@@ -50,33 +63,205 @@ def _ensure_webengine() -> bool:
     return _webengine_available
 
 
-# Persistent cookie tracker — maintains a live dict of YouTube/Google cookies
-# so we never need loadAllCookies() + QEventLoop timing hacks.
-_tracked_cookies: dict[str, str] = {}  # name -> value
+# ---------------------------------------------------------------------------
+# Host matching
+# ---------------------------------------------------------------------------
+
+
+def host_matches(host: str, domains: Iterable[str]) -> bool:
+    """True when ``host`` is one of ``domains`` or a subdomain of one.
+
+    Always an exact or dot-suffix comparison. A substring test would accept
+    ``chaturbate.com.evil.example`` and ``notyoutube.com``.
+    """
+    host = host.lower().strip(".")
+    if not host:
+        return False
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def cookie_applies(cookie_domain: str, request_host: str) -> bool:
+    """Would a browser send a cookie stored under ``cookie_domain`` to ``request_host``?
+
+    Chromium and Qt both write a domain cookie with a leading dot
+    (``.youtube.com``, sent to every subdomain) and a host-only cookie without
+    one (``www.youtube.com``, sent to that host alone).
+    """
+    cookie_domain = cookie_domain.lower()
+    if not cookie_domain.strip("."):
+        return False
+    if cookie_domain.startswith("."):
+        return request_host == cookie_domain[1:] or request_host.endswith(cookie_domain)
+    return request_host == cookie_domain
+
+
+# ---------------------------------------------------------------------------
+# Cookie tracking
+# ---------------------------------------------------------------------------
+
+# Microseconds between the Chromium epoch (1601-01-01) and the Unix epoch.
+_CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600 * 1_000_000
+
+CookieKey = tuple[str, str]  # (domain, name)
+
+
+class CookieTracker:
+    """The cookies of one site in a web profile, as the app may replay them.
+
+    Two sources are merged. The profile's SQLite database has what was
+    persisted by earlier runs (``loadAllCookies()`` does not replay those
+    through ``cookieAdded``), and the ``cookieAdded``/``cookieRemoved`` signals
+    carry what changed in this run, which Chromium only writes to the database
+    some time later.
+
+    Cookies are keyed by (domain, name), so a cookie of the same name on
+    another domain can neither replace nor remove the real one, and only
+    cookies whose domain passes ``applies`` are kept at all.
+
+    Readers run on worker threads (the API clients) while the signals arrive
+    on the GUI thread, hence the lock.
+    """
+
+    # Chromium replaces a cookie by removing the old one and adding the new
+    # one, so a removal is only believed once this long has passed with no
+    # replacement. Without the delay a reader on another thread can catch the
+    # gap and see a logged-in session as logged out.
+    REMOVAL_GRACE_SECONDS = 5.0
+
+    def __init__(
+        self,
+        applies: Callable[[str], bool],
+        session_cookie: str,
+        db_path: Callable[[], Path],
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._applies = applies
+        self._session_cookie = session_cookie
+        self._db_path = db_path
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._live: dict[CookieKey, str] = {}
+        # Removals still inside the grace period: key -> when it was removed.
+        self._removed_at: dict[CookieKey, float] = {}
+        # Removals that stood. The database row outlives the cookie until
+        # Chromium flushes, so these keys are ignored when reading it.
+        self._gone: set[CookieKey] = set()
+        # Set by an explicit logout. deleteAllCookies() is asynchronous and the
+        # database lags further behind; until a new session cookie arrives
+        # nothing from either source may be reported.
+        self._logged_out = False
+
+    def on_added(self, domain: str, name: str, value: str) -> None:
+        """Record a cookie the profile just stored."""
+        if not self._applies(domain):
+            return
+        key = (domain.lower(), name)
+        with self._lock:
+            self._live[key] = value
+            self._removed_at.pop(key, None)
+            self._gone.discard(key)
+            if name == self._session_cookie and value:
+                self._logged_out = False
+
+    def on_removed(self, domain: str, name: str) -> None:
+        """Note that the profile dropped a cookie (expiry, logout or rotation)."""
+        if not self._applies(domain):
+            return
+        with self._lock:
+            self._removed_at[(domain.lower(), name)] = self._clock()
+
+    def clear(self) -> None:
+        """Forget everything: the user logged out."""
+        with self._lock:
+            self._live.clear()
+            self._removed_at.clear()
+            self._logged_out = True
+
+    def cookies(self) -> dict[CookieKey, str]:
+        """Current cookies of the site, keyed by (domain, name)."""
+        stored = self._read_database()
+        with self._lock:
+            if self._logged_out:
+                return {}
+            now = self._clock()
+            for key, removed_at in list(self._removed_at.items()):
+                if now - removed_at >= self.REMOVAL_GRACE_SECONDS:
+                    del self._removed_at[key]
+                    self._live.pop(key, None)
+                    self._gone.add(key)
+            merged = {key: value for key, value in stored.items() if key not in self._gone}
+            merged.update(self._live)
+            return merged
+
+    def cookie_string(self) -> str:
+        """The cookies as a ``Cookie`` header value, or "" when there are none."""
+        return "; ".join(f"{name}={value}" for (_domain, name), value in self.cookies().items())
+
+    def has_session(self) -> bool:
+        """True when the session cookie is present with a value."""
+        return any(
+            name == self._session_cookie and bool(value)
+            for (_domain, name), value in self.cookies().items()
+        )
+
+    def _read_database(self) -> dict[CookieKey, str]:
+        """Read the site's unexpired cookies from the profile's database."""
+        db_path = self._db_path()
+        if not db_path.exists():
+            return {}
+        now_chromium = int(time.time() * 1_000_000) + _CHROMIUM_EPOCH_OFFSET_US
+        cookies: dict[CookieKey, str] = {}
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                rows = conn.execute(
+                    "SELECT host_key, name, value FROM cookies "
+                    "WHERE expires_utc = 0 OR expires_utc > ?",
+                    (now_chromium,),
+                ).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            logger.warning("Failed to read cookies from %s", db_path.parent.name, exc_info=True)
+            return {}
+        for host_key, name, value in rows:
+            if isinstance(host_key, str) and self._applies(host_key):
+                cookies[(host_key.lower(), str(name))] = str(value)
+        return cookies
+
+
+def connect_cookie_tracker(profile: QWebEngineProfile, tracker: CookieTracker) -> None:
+    """Feed ``tracker`` from the profile's cookie store."""
+
+    def added(cookie: Any) -> None:
+        tracker.on_added(
+            cookie.domain(),
+            bytes(cookie.name().data()).decode(errors="replace"),
+            bytes(cookie.value().data()).decode(errors="replace"),
+        )
+
+    def removed(cookie: Any) -> None:
+        tracker.on_removed(cookie.domain(), bytes(cookie.name().data()).decode(errors="replace"))
+
+    store = profile.cookieStore()
+    store.cookieAdded.connect(added)
+    store.cookieRemoved.connect(removed)
+    store.loadAllCookies()
+
+
+def _youtube_cookie_db() -> Path:
+    return Path(get_data_dir() / "webengine" / "Cookies")
+
+
+def _is_youtube_request_cookie(domain: str) -> bool:
+    return cookie_applies(domain, _YOUTUBE_REQUEST_HOST)
+
+
+# Only cookies a browser would send to www.youtube.com. The profile also holds
+# the Google account's own cookies (accounts.google.com); those are not
+# YouTube's to receive and must never be put on a YouTube request.
+_tracker = CookieTracker(_is_youtube_request_cookie, "SID", _youtube_cookie_db)
 _tracker_connected: bool = False
-# Set when cookies are explicitly cleared; prevents stale DB reads from
-# reporting logged-in before Chromium flushes the deletion to disk.
-_force_logged_out: bool = False
-
-
-def _on_cookie_added(cookie: Any) -> None:
-    """Track YouTube/Google cookies as they're added to the profile."""
-    global _force_logged_out
-    domain = cookie.domain()
-    name = cookie.name().data().decode()
-    if "youtube.com" in domain or "google.com" in domain:
-        value = cookie.value().data().decode()
-        _tracked_cookies[name] = value
-        if name == "SID":
-            _force_logged_out = False
-
-
-def _on_cookie_removed(cookie: Any) -> None:
-    """Track YouTube/Google cookies as they're removed from the profile."""
-    domain = cookie.domain()
-    if "youtube.com" in domain or "google.com" in domain:
-        name = cookie.name().data().decode()
-        _tracked_cookies.pop(name, None)
 
 
 def _get_shared_profile() -> QWebEngineProfile | None:
@@ -98,80 +283,30 @@ def _get_shared_profile() -> QWebEngineProfile | None:
 
     if not _tracker_connected:
         _tracker_connected = True
-        store = _shared_profile.cookieStore()
-        store.cookieAdded.connect(_on_cookie_added)
-        store.cookieRemoved.connect(_on_cookie_removed)
-        # Load existing cookies from disk so the tracker is populated
-        store.loadAllCookies()
+        connect_cookie_tracker(_shared_profile, _tracker)
 
     return _shared_profile
 
 
-def _read_cookies_from_db() -> dict[str, str]:
-    """Read YouTube/Google cookies directly from the Chromium SQLite database.
-
-    loadAllCookies() doesn't emit cookieAdded for persisted Chromium cookies,
-    so we read the database file directly for login checks and cookie strings.
-    """
-    import sqlite3
-
-    db_path = Path(get_data_dir() / "webengine" / "Cookies")
-    if not db_path.exists():
-        return {}
-
-    cookies: dict[str, str] = {}
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        cursor = conn.execute(
-            "SELECT name, value FROM cookies "
-            "WHERE host_key LIKE '%youtube.com' OR host_key LIKE '%google.com'"
-        )
-        for name, value in cursor:
-            cookies[name] = value
-        conn.close()
-    except Exception:
-        logger.warning("Failed to read YouTube cookies from database", exc_info=True)
-    return cookies
-
-
-def _get_all_cookies() -> dict[str, str]:
-    """Get YouTube/Google cookies from all sources.
-
-    Merges the on-disk Chromium database with the in-memory tracker.
-    The in-memory tracker has cookies from the current session (populated
-    by the cookieAdded signal) which may not be flushed to disk yet.
-    """
-    cookies = _read_cookies_from_db()
-    cookies.update(_tracked_cookies)
-    return cookies
-
-
 def get_youtube_cookie_string() -> str:
-    """Extract YouTube cookies from the shared profile as 'name=value; ...' string."""
-    cookies = _get_all_cookies()
-    if not cookies:
-        return ""
-    return "; ".join(f"{name}={value}" for name, value in cookies.items())
+    """Extract YouTube cookies from the shared profile as 'name=value; ...' string.
+
+    Empty once the user has logged out.
+    """
+    return _tracker.cookie_string()
 
 
 def has_youtube_login() -> bool:
     """Check if the YouTube profile has auth cookies (SID present)."""
-    if _force_logged_out:
-        return False
-    if "SID" in _tracked_cookies:
-        return True
-    cookies = _read_cookies_from_db()
-    return "SID" in cookies
+    return _tracker.has_session()
 
 
 def clear_youtube_cookies() -> None:
     """Clear all cookies from the shared YouTube profile."""
-    global _force_logged_out
     profile = _get_shared_profile()
     if profile is not None:
         profile.cookieStore().deleteAllCookies()
-    _tracked_cookies.clear()
-    _force_logged_out = True
+    _tracker.clear()
 
 
 class YouTubeWebChatWidget(QWidget):
