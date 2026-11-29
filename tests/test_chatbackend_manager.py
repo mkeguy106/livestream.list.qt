@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QThread
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QThread, Signal
 from PySide6.QtWidgets import QApplication
 
 from livestream_list.chat import manager as manager_mod
@@ -386,6 +386,173 @@ def test_relogin_does_not_leave_the_old_worker_and_connection_behind(
     assert not shiboken6.isValid(old_conn)
     assert pump(qt_app, lambda: manager.is_connected(KEY))  # the replacement is up
     assert manager._connections[KEY] is not old_conn
+
+
+# --- Login changes and manual reconnect ------------------------------------------
+
+
+class FakeWhisperWorker(QObject):
+    """Stands in for the EventSub whisper listener: no thread, no network."""
+
+    whisper_received = Signal(object)
+    authenticated_as = Signal(str)
+    created: list[FakeWhisperWorker] = []
+
+    def __init__(self, oauth_token: str, client_id: str, parent: Any = None) -> None:
+        super().__init__(parent)
+        self.token = oauth_token
+        self.running = False
+        FakeWhisperWorker.created.append(self)
+
+    def start(self) -> None:
+        self.running = True
+
+    def stop(self) -> None:
+        self.running = False
+
+    def isRunning(self) -> bool:  # noqa: N802 - QThread's name
+        return self.running
+
+    def wait(self, _msecs: int = 0) -> bool:
+        return True
+
+
+@pytest.fixture
+def whisper_workers(monkeypatch: pytest.MonkeyPatch) -> list[FakeWhisperWorker]:
+    FakeWhisperWorker.created = []
+    monkeypatch.setattr(manager_mod, "WhisperEventSubWorker", FakeWhisperWorker)
+    return FakeWhisperWorker.created
+
+
+def test_twitch_logout_with_no_twitch_chat_open_stops_the_whisper_listener(
+    manager, whisper_workers
+):
+    manager.settings.twitch.access_token = "old-token"
+    manager._ensure_whisper_listener()
+    (listener,) = whisper_workers
+    assert listener.running
+
+    manager.settings.twitch.access_token = ""  # logged out in Preferences
+    manager.reconnect_twitch()
+
+    assert not listener.running  # it was still listening with the old token
+    assert manager._whisper_worker is None
+    assert whisper_workers == [listener]  # and none was started without a login
+
+
+def test_twitch_login_change_with_no_twitch_chat_open_restarts_the_whisper_listener(
+    manager, whisper_workers
+):
+    manager.settings.twitch.access_token = "old-token"
+    manager._ensure_whisper_listener()
+
+    manager.settings.twitch.access_token = "new-token"  # logged in as someone else
+    manager.reconnect_twitch()
+
+    old, new = whisper_workers
+    assert not old.running
+    assert new.running and new.token == "new-token"
+    assert manager._whisper_worker is new
+
+
+@pytest.mark.parametrize(
+    ("reconnect", "module", "check"),
+    [
+        ("reconnect_youtube", "youtube_web_chat", "has_youtube_login"),
+        ("reconnect_chaturbate", "chaturbate_web_chat", "has_chaturbate_login"),
+    ],
+)
+@pytest.mark.parametrize("logged_in", [True, False])
+def test_web_chat_login_state_comes_from_the_web_profile(
+    manager, monkeypatch, reconnect, module, check, logged_in
+):
+    import importlib
+
+    web_chat = importlib.import_module(f"livestream_list.gui.chat.{module}")
+    monkeypatch.setattr(web_chat, check, lambda: logged_in)
+    # What the old check read. A login made in the app leaves both empty, and
+    # a value left over from an older version says nothing about today.
+    manager.settings.youtube.cookies = "" if logged_in else "SID=stale"
+    manager.settings.chaturbate.login_name = "" if logged_in else "stale"
+    states: list[bool] = []
+    manager.auth_state_changed.connect(states.append)
+
+    getattr(manager, reconnect)()
+
+    assert states == [logged_in]
+
+
+class FlakyConnection(FakeConnection):
+    """Drops straight away, as many times as ``drops`` says, then stays connected."""
+
+    def __init__(self, parent: Any = None, drops: int = 0, give_up: bool = False) -> None:
+        super().__init__(parent)
+        self.drops = drops
+        self.give_up = give_up
+        self.attempts = 0
+
+    async def connect_to_channel(self, channel_id: str, **kwargs: object) -> None:
+        self.attempts += 1
+        if self.attempts <= self.drops:
+            if self.give_up:
+                self._should_reconnect = False
+            return
+        await super().connect_to_channel(channel_id, **kwargs)
+
+    def _get_next_backoff(self) -> float:
+        return 60.0  # far longer than the test: only a wake-up ends the wait
+
+
+def test_reconnect_chat_ends_the_wait_before_the_next_attempt(
+    manager, qt_app, twitch_livestream, monkeypatch
+):
+    conn = FlakyConnection(parent=manager, drops=1)
+    monkeypatch.setattr(manager, "_create_connection", lambda platform: conn)
+    waiting: list[float] = []
+    manager.chat_reconnecting.connect(lambda key, delay: waiting.append(delay))
+    manager._livestreams[KEY] = twitch_livestream
+    manager._start_connection(KEY, twitch_livestream)
+    assert pump(qt_app, lambda: waiting == [60.0])
+    assert not manager.is_connected(KEY)
+
+    manager.reconnect_chat(KEY)
+
+    assert pump(qt_app, lambda: manager.is_connected(KEY)), "still waiting out the backoff"
+    assert conn.attempts == 2
+    assert manager._connections[KEY] is conn  # same worker, woken early
+
+
+def test_reconnect_chat_starts_again_after_the_worker_gave_up(
+    manager, qt_app, twitch_livestream, monkeypatch
+):
+    made: list[FlakyConnection] = []
+
+    def create_connection(platform: StreamPlatform) -> FlakyConnection:
+        # The first connection is refused for good; its replacement works.
+        conn = FlakyConnection(parent=manager, drops=0 if made else 1, give_up=True)
+        made.append(conn)
+        return conn
+
+    monkeypatch.setattr(manager, "_create_connection", create_connection)
+    gave_up: list[str] = []
+    manager.chat_reconnect_failed.connect(gave_up.append)
+    manager._livestreams[KEY] = twitch_livestream
+    manager._start_connection(KEY, twitch_livestream)
+    assert pump(qt_app, lambda: gave_up == [KEY])
+    old_worker = manager._workers[KEY]
+    assert old_worker.wait(2000)  # it has exited: there is nothing left to wake
+
+    manager.reconnect_chat(KEY)
+
+    assert pump(qt_app, lambda: manager.is_connected(KEY)), "the chat stayed dead"
+    assert len(made) == 2 and manager._connections[KEY] is made[1]
+    assert manager._workers[KEY] is not old_worker
+
+
+def test_reconnect_chat_ignores_a_chat_that_is_not_open(manager, qt_app):
+    manager.reconnect_chat("twitch:nobody")  # must not raise or start anything
+
+    assert manager._workers == {} and manager._connections == {}
 
 
 # --- Shutdown -----------------------------------------------------------------

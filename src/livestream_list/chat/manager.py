@@ -51,6 +51,31 @@ SHUTDOWN_TIMEOUT = 5.0  # seconds
 NOT_CONNECTED_ERROR = "Cannot send: chat is not connected."
 
 
+def web_login_state(platform: StreamPlatform) -> bool:
+    """Whether the embedded web profile for YouTube or Chaturbate is logged in.
+
+    The login lives in the web profile's cookies. ``settings.youtube.cookies``
+    and ``settings.chaturbate.login_name`` are left over from older login
+    methods and stay empty for a login made in the app.
+
+    Imported here, not at module level: the web chat modules are GUI code that
+    imports this package. They import no QtWebEngine themselves, and the
+    cookie check reads the profile's cookie database, so this works (and says
+    "not logged in") where QtWebEngine is missing.
+    """
+    try:
+        if platform == StreamPlatform.YOUTUBE:
+            from ..gui.chat.youtube_web_chat import has_youtube_login
+
+            return has_youtube_login()
+        from ..gui.chat.chaturbate_web_chat import has_chaturbate_login
+
+        return has_chaturbate_login()
+    except ImportError:
+        logger.debug("Web chat modules unavailable; treating %s as logged out", platform.value)
+        return False
+
+
 class ChatManager(QObject):
     """Manages chat connections and coordinates with the UI.
 
@@ -360,6 +385,11 @@ class ChatManager(QObject):
         """Reconnect all chat connections for a platform."""
         keys = [key for key, ls in self._livestreams.items() if ls.channel.platform == platform]
         if not keys:
+            # The login changed whether or not a chat of this platform is
+            # open. Skipping this step left the whisper listener running on
+            # the old token after a Twitch logout with no Twitch tab open.
+            if post_reconnect:
+                post_reconnect()
             if emit_on_empty:
                 self.auth_state_changed.emit(has_auth)
             return
@@ -367,17 +397,38 @@ class ChatManager(QObject):
         logger.info(f"Reconnecting {len(keys)} {platform.value} chats")
 
         for key in keys:
-            worker = self._workers.pop(key, None)
-            if worker:
-                worker.stop()
-                worker.wait(500)
-            connection = self._disconnect_connection_signals(key)
-            self._retire(worker, connection)
-            self._start_connection(key, self._livestreams[key])
+            self._restart_connection(key)
 
         if post_reconnect:
             post_reconnect()
         self.auth_state_changed.emit(has_auth)
+
+    def _restart_connection(self, channel_key: str) -> None:
+        """Replace a channel's connection and worker with fresh ones."""
+        worker = self._workers.pop(channel_key, None)
+        if worker:
+            worker.stop()
+            worker.wait(500)
+        connection = self._disconnect_connection_signals(channel_key)
+        self._retire(worker, connection)
+        self._start_connection(channel_key, self._livestreams[channel_key])
+
+    def reconnect_chat(self, channel_key: str) -> None:
+        """Reconnect one chat now, at the user's request.
+
+        While the worker is waiting out its backoff this ends the wait. Once
+        the worker has given up (it has exited, so there is nothing to wake)
+        the connection is started again from scratch.
+        """
+        if channel_key not in self._livestreams or channel_key in self._web_chat_keys:
+            return
+        worker = self._workers.get(channel_key)
+        if worker and worker.isRunning():
+            worker.connection._reset_backoff()
+            worker.request_immediate_reconnect()
+            return
+        logger.info(f"Restarting chat connection for {channel_key}")
+        self._restart_connection(channel_key)
 
     def reconnect_twitch(self) -> None:
         """Reconnect all Twitch chat connections with the current token."""
@@ -403,11 +454,11 @@ class ChatManager(QObject):
 
     def reconnect_youtube(self) -> None:
         """Notify auth state for YouTube (web embed handles its own connection)."""
-        self.auth_state_changed.emit(bool(self.settings.youtube.cookies))
+        self.auth_state_changed.emit(web_login_state(StreamPlatform.YOUTUBE))
 
     def reconnect_chaturbate(self) -> None:
         """Notify auth state for Chaturbate (web embed handles its own connection)."""
-        self.auth_state_changed.emit(bool(self.settings.chaturbate.login_name))
+        self.auth_state_changed.emit(web_login_state(StreamPlatform.CHATURBATE))
 
     def close_chat(self, channel_key: str) -> None:
         """Close a chat connection."""
