@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import aiohttp
 
-from ..core.models import StreamPlatform
+from ..core.models import StreamPlatform, is_youtube_channel_id
 from ..core.urls import is_web_url
 
 logger = logging.getLogger(__name__)
@@ -149,6 +149,19 @@ async def _fetch_twitch_socials(channel_id: str) -> dict[str, str]:
     return socials
 
 
+def youtube_about_url(channel_id: str) -> str:
+    """The /about page of a YouTube channel stored as a channel id or a handle.
+
+    Channel ids need the /channel/UC.../about form. A "UC" prefix alone does
+    not make an id: the handle @UCLA is stored as "UCLA" or "@UCLA".
+    """
+    if is_youtube_channel_id(channel_id):
+        return f"https://www.youtube.com/channel/{channel_id}/about"
+    if channel_id.startswith("@"):
+        return f"https://www.youtube.com/{channel_id}/about"
+    return f"https://www.youtube.com/@{channel_id}/about"
+
+
 async def _fetch_youtube_socials(channel_id: str) -> dict[str, str]:
     """Fetch socials from YouTube channel about page."""
     socials: dict[str, str] = {}
@@ -161,15 +174,7 @@ async def _fetch_youtube_socials(channel_id: str) -> dict[str, str]:
         "Accept-Language": "en-US,en;q=0.9",
     }
 
-    # YouTube channel ID might be @handle or UCxxxx format
-    # For UC IDs, we need to use /channel/UC.../about format
-    channel_path = channel_id
-    if channel_path.startswith("UC"):
-        url = f"https://www.youtube.com/channel/{channel_path}/about"
-    elif channel_path.startswith("@"):
-        url = f"https://www.youtube.com/{channel_path}/about"
-    else:
-        url = f"https://www.youtube.com/@{channel_path}/about"
+    url = youtube_about_url(channel_id)
 
     logger.debug(f"Fetching YouTube socials from: {url}")
 

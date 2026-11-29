@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import threading
 
-from .models import StreamPlatform
+from .models import StreamPlatform, is_youtube_channel_id
 from .platform import IS_FLATPAK, IS_WINDOWS, host_command
 from .settings import ChatSettings
 from .urls import is_web_url, open_url
@@ -210,7 +210,7 @@ class ChatLauncher:
                 return f"https://www.youtube.com/watch?v={video_id}"
             if channel.startswith("@"):
                 return f"https://youtube.com/{channel}/live"
-            elif channel.startswith("UC"):
+            elif is_youtube_channel_id(channel):
                 return f"https://youtube.com/channel/{channel}/live"
             else:
                 return f"https://youtube.com/@{channel}/live"

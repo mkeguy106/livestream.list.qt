@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from ...chat.emotes.cache import EmoteCache
 from ...chat.models import ChatUser
+from ...chat.socials import youtube_about_url
 from ...core.models import StreamPlatform
 from ...core.settings import BuiltinChatSettings
 from ...core.urls import open_url
@@ -251,12 +252,7 @@ class UserCardFetchWorker:
             "Accept-Language": "en-US,en;q=0.9",
         }
 
-        if channel_id.startswith("UC"):
-            url = f"https://www.youtube.com/channel/{channel_id}/about"
-        elif channel_id.startswith("@"):
-            url = f"https://www.youtube.com/{channel_id}/about"
-        else:
-            url = f"https://www.youtube.com/@{channel_id}/about"
+        url = youtube_about_url(channel_id)
 
         try:
             async with aiohttp.ClientSession(headers=headers) as session:
