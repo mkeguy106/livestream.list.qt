@@ -64,7 +64,18 @@ class ChatMessageModel(QAbstractListModel):
 
         # Trim from front unless paused (user scrolled up)
         if not self._trim_paused:
+            if 0 < self._max_messages <= new_count:
+                # The batch alone fills the buffer (disk history longer than
+                # the scrollback setting). Nothing already here survives and
+                # only the newest part of the batch fits; removing "overflow"
+                # rows would ask for more rows than exist.
+                self.beginResetModel()
+                self._messages.clear()
+                self._messages.extend(messages[-self._max_messages :])
+                self.endResetModel()
+                return
             overflow = max(0, len(self._messages) + new_count - self._max_messages)
+            overflow = min(overflow, len(self._messages))
             if overflow > 0:
                 self.beginRemoveRows(QModelIndex(), 0, overflow - 1)
                 for _ in range(overflow):
@@ -101,6 +112,13 @@ class ChatMessageModel(QAbstractListModel):
                     msg.is_moderated = True
                     idx = self.index(i)
                     self.dataChanged.emit(idx, idx)
+        elif event.type == "clear" and self._messages:
+            # A moderator cleared the whole chat. Mark the rows rather than
+            # drop them, so they follow the user's "moderated message display"
+            # setting like any other removed message.
+            for msg in self._messages:
+                msg.is_moderated = True
+            self.dataChanged.emit(self.index(0), self.index(len(self._messages) - 1))
 
     def clear_messages(self) -> None:
         """Remove all messages."""

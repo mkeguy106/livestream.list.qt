@@ -48,6 +48,11 @@ class ChatSearchMixin:
     _model: ChatMessageModel
     _list_view: QAbstractItemView
 
+    # The parsed query the current matches were computed for, or None when no
+    # search is active. Kept so the matches can follow the model as it changes.
+    _search_query: tuple[str, dict[str, str]] | None = None
+    _search_tracks_model: bool = False
+
     def _toggle_search(self) -> None:
         """Toggle the search bar visibility."""
         if self._search_widget.isVisible():
@@ -63,6 +68,7 @@ class ChatSearchMixin:
         self._search_input.clear()
         self._search_matches.clear()
         self._search_current = -1
+        self._search_query = None
         self._search_count_label.setText("")
 
     @staticmethod
@@ -131,6 +137,7 @@ class ChatSearchMixin:
         """Update search matches when query changes."""
         self._search_matches.clear()
         self._search_current = -1
+        self._search_query = None
 
         if not text:
             self._search_count_label.setText("")
@@ -143,13 +150,9 @@ class ChatSearchMixin:
             self._search_count_label.setText("")
             return
 
-        for row in range(self._model.rowCount()):
-            index = self._model.index(row, 0)
-            msg = index.data(MessageRole)
-            if not msg or not isinstance(msg, ChatMessage):
-                continue
-            if self._matches_query(msg, plain_text, predicates):
-                self._search_matches.append(row)
+        self._search_query = (plain_text, predicates)
+        self._track_model_for_search()
+        self._search_matches.extend(self._matching_rows(0, self._model.rowCount() - 1))
 
         if self._search_matches:
             # Start at the most recent match
@@ -157,6 +160,86 @@ class ChatSearchMixin:
             self._scroll_to_search_match()
         else:
             self._search_count_label.setText("No matches")
+
+    def _matching_rows(self, first: int, last: int) -> list[int]:
+        """Rows in ``first..last`` that match the active query."""
+        if self._search_query is None:
+            return []
+        plain_text, predicates = self._search_query
+        rows: list[int] = []
+        for row in range(first, last + 1):
+            msg = self._model.index(row, 0).data(MessageRole)
+            if isinstance(msg, ChatMessage) and self._matches_query(msg, plain_text, predicates):
+                rows.append(row)
+        return rows
+
+    def _track_model_for_search(self) -> None:
+        """Keep the matches in step with the model.
+
+        Matches are row numbers, and chat is a moving buffer: rows are trimmed
+        from the front and appended at the end all the time. Without this the
+        stored rows soon point at unrelated messages and new matches are
+        never found.
+        """
+        if self._search_tracks_model:
+            return
+        self._search_tracks_model = True
+        self._model.rowsInserted.connect(self._on_search_rows_inserted)
+        self._model.rowsRemoved.connect(self._on_search_rows_removed)
+        self._model.modelReset.connect(self._on_search_model_reset)
+
+    def _current_search_row(self) -> int:
+        if 0 <= self._search_current < len(self._search_matches):
+            return self._search_matches[self._search_current]
+        return -1
+
+    def _on_search_rows_inserted(self, _parent: object, first: int, last: int) -> None:
+        if self._search_query is None:
+            return
+        count = last - first + 1
+        current_row = self._current_search_row()
+        if current_row >= first:
+            current_row += count
+        shifted = [row + count if row >= first else row for row in self._search_matches]
+        self._search_matches[:] = sorted(shifted + self._matching_rows(first, last))
+        self._settle_search_current(current_row)
+
+    def _on_search_rows_removed(self, _parent: object, first: int, last: int) -> None:
+        if self._search_query is None:
+            return
+        count = last - first + 1
+        current_row = self._current_search_row()
+        if current_row > last:
+            current_row -= count
+        elif current_row >= first:
+            current_row = -1  # the current match itself was removed
+        self._search_matches[:] = [
+            row - count if row > last else row
+            for row in self._search_matches
+            if not first <= row <= last
+        ]
+        self._settle_search_current(current_row)
+
+    def _on_search_model_reset(self) -> None:
+        if self._search_query is None:
+            return
+        self._search_matches[:] = self._matching_rows(0, self._model.rowCount() - 1)
+        self._settle_search_current(-1)
+
+    def _settle_search_current(self, current_row: int) -> None:
+        """Point the current match at ``current_row`` again and refresh the count.
+
+        Does not scroll: the model changed, the user did not ask to move.
+        """
+        if not self._search_matches:
+            self._search_current = -1
+            self._search_count_label.setText("No matches")
+            return
+        if current_row in self._search_matches:
+            self._search_current = self._search_matches.index(current_row)
+        else:
+            self._search_current = min(max(self._search_current, 0), len(self._search_matches) - 1)
+        self._search_count_label.setText(f"{self._search_current + 1}/{len(self._search_matches)}")
 
     def _search_next(self) -> None:
         """Navigate to the next search match."""
