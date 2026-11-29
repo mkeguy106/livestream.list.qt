@@ -155,8 +155,26 @@ class _SpellBackend:
         candidates = self._engine.candidates(word)
         if not candidates:
             return []
-        # Sort by edit distance so get_confident_correction works correctly
-        return sorted(candidates, key=lambda s: _damerau_levenshtein(word.lower(), s.lower()))
+        # Closest first, so get_confident_correction works correctly. Many
+        # candidates tie at distance 1 ("teh": the, tea, ten, teth...), and
+        # autocorrect applies the first one, so break ties by how common the
+        # word is; the name makes the order independent of set order.
+        frequency = self._engine.word_frequency
+        lower = word.lower()
+        return sorted(
+            candidates,
+            key=lambda s: (_damerau_levenshtein(lower, s.lower()), -frequency[s], s),
+        )
+
+    @property
+    def adds_are_cheap(self) -> bool:
+        """True if adding one word at a time is affordable on the GUI thread.
+
+        hunspell's add is a hash insert. pyspellchecker rebuilds its letter
+        set from the whole 160k-word dictionary on every load_words call,
+        about 22 ms however few words are added.
+        """
+        return self.name == "hunspell"
 
     def add(self, word: str) -> None:
         if self.name == "hunspell":
@@ -253,6 +271,11 @@ class SpellChecker:
 
         # Register callback so future dictionary additions sync to backend
         self._dict.set_on_words_added(self._on_dict_words_added)
+        # A username arrives with every chatter's first message. They are
+        # whitelisted by the dictionary itself (_should_skip), so the backend
+        # only needs them where adding one costs nothing.
+        if self._spell.adds_are_cheap:
+            self._dict.set_on_username_added(self._spell.add)
 
     def _on_dict_words_added(self, words: set[str]) -> None:
         """Callback when new words are added to the custom dictionary."""
@@ -326,12 +349,20 @@ class SpellChecker:
             while i < length and (text[i].isalpha() or text[i].isdigit() or text[i] == "'"):
                 i += 1
 
-            word = text[start:i]
+            # An apostrophe belongs to a word only inside it (don't). At the
+            # end it is a closing quote or a plural possessive ('hello', dogs'),
+            # and keeping it made a correct word a typo that autocorrect then
+            # "fixed" by deleting the quote.
+            end = i
+            while end > start + 1 and text[end - 1] == "'":
+                end -= 1
+
+            word = text[start:end]
 
             # Skip if inside a URL span
             in_url = False
             for url_start, url_end in url_spans:
-                if start >= url_start and i <= url_end:
+                if start >= url_start and end <= url_end:
                     in_url = True
                     break
             if in_url:
@@ -342,7 +373,7 @@ class SpellChecker:
                 actual_start = start
                 if text[start] in ("@", ":", "!"):
                     actual_start = start + 1
-                results.append((actual_start, i, text[actual_start:i]))
+                results.append((actual_start, end, text[actual_start:end]))
 
         return results
 
