@@ -3,13 +3,51 @@
 import json
 import logging
 import re
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import aiohttp
 
 from ..core.models import StreamPlatform
+from ..core.urls import is_web_url
 
 logger = logging.getLogger(__name__)
+
+# Registered domain -> platform. Matched against the URL's host, never the
+# whole URL: as substrings, "x.com" is in dropbox.com, xbox.com and netflix.com.
+_SOCIAL_DOMAINS = {
+    "twitter.com": "twitter",
+    "x.com": "twitter",
+    "instagram.com": "instagram",
+    "tiktok.com": "tiktok",
+    "discord.gg": "discord",
+    "discord.com": "discord",
+    "facebook.com": "facebook",
+    "patreon.com": "patreon",
+    "twitch.tv": "twitch",
+    "kick.com": "kick",
+    "youtube.com": "youtube",
+}
+
+# Link-title keyword -> platform, tried in this order. Matched as whole words:
+# as substrings, "x" is in "Extra Life" and "kick" is in "Kickstarter".
+_TITLE_KEYWORDS = [
+    (re.compile(rf"\b{re.escape(keyword)}\b"), platform)
+    for keyword, platform in (
+        ("twitter", "twitter"),
+        ("x", "twitter"),
+        ("instagram", "instagram"),
+        ("tiktok", "tiktok"),
+        ("discord", "discord"),
+        ("facebook", "facebook"),
+        ("patreon", "patreon"),
+        ("kick", "kick"),
+        ("twitch", "twitch"),
+        ("website", "website"),
+        ("youtube", "youtube"),
+        ("second channel", "youtube2"),
+        ("clips", "youtube_clips"),
+    )
+]
 
 
 def _normalize_social_name(name: str) -> str:
@@ -28,49 +66,26 @@ def _normalize_social_name(name: str) -> str:
 
 
 def _detect_social_from_url(url: str) -> str | None:
-    """Detect social media platform from URL."""
-    url_lower = url.lower()
-    if "twitter.com" in url_lower or "x.com" in url_lower:
-        return "twitter"
-    elif "instagram.com" in url_lower:
-        return "instagram"
-    elif "tiktok.com" in url_lower:
-        return "tiktok"
-    elif "discord.gg" in url_lower or "discord.com" in url_lower:
-        return "discord"
-    elif "facebook.com" in url_lower:
-        return "facebook"
-    elif "patreon.com" in url_lower:
-        return "patreon"
-    elif "twitch.tv" in url_lower:
-        return "twitch"
-    elif "kick.com" in url_lower:
-        return "kick"
-    elif "youtube.com" in url_lower:
-        return "youtube"
+    """Detect social media platform from the URL's host."""
+    try:
+        # Without a scheme ("twitter.com/someone") urlsplit reads it all as a path.
+        host = urlsplit(url if "://" in url else f"//{url}").hostname
+    except ValueError:
+        return None
+    if not host:
+        return None
+    host = host.lower()
+    for domain, platform in _SOCIAL_DOMAINS.items():
+        if host == domain or host.endswith("." + domain):
+            return platform
     return None
 
 
 def _detect_social_from_title(title: str) -> str | None:
     """Detect social media platform from link title."""
     title_lower = title.lower()
-    title_map = {
-        "twitter": "twitter",
-        "x": "twitter",
-        "instagram": "instagram",
-        "tiktok": "tiktok",
-        "discord": "discord",
-        "facebook": "facebook",
-        "patreon": "patreon",
-        "kick": "kick",
-        "twitch": "twitch",
-        "website": "website",
-        "youtube": "youtube",
-        "second channel": "youtube2",
-        "clips": "youtube_clips",
-    }
-    for keyword, platform in title_map.items():
-        if keyword in title_lower:
+    for pattern, platform in _TITLE_KEYWORDS:
+        if pattern.search(title_lower):
             return platform
     return None
 
@@ -379,14 +394,18 @@ async def _fetch_chaturbate_socials(channel_id: str) -> dict[str, str]:
 async def fetch_socials(channel_id: str, platform: StreamPlatform) -> dict[str, str]:
     """Fetch social media links for a channel.
 
-    Returns a dict of {platform_name: url}.
+    Returns a dict of {platform_name: url}. Every URL is an absolute http(s)
+    URL: the values come from profile fields that streamers fill in freely,
+    and the banner turns each one into a link the desktop is asked to open.
     """
     if platform == StreamPlatform.TWITCH:
-        return await _fetch_twitch_socials(channel_id)
+        socials = await _fetch_twitch_socials(channel_id)
     elif platform == StreamPlatform.YOUTUBE:
-        return await _fetch_youtube_socials(channel_id)
+        socials = await _fetch_youtube_socials(channel_id)
     elif platform == StreamPlatform.KICK:
-        return await _fetch_kick_socials(channel_id)
+        socials = await _fetch_kick_socials(channel_id)
     elif platform == StreamPlatform.CHATURBATE:
-        return await _fetch_chaturbate_socials(channel_id)
-    return {}
+        socials = await _fetch_chaturbate_socials(channel_id)
+    else:
+        return {}
+    return {name: url for name, url in socials.items() if is_web_url(url)}
