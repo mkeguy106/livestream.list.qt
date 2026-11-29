@@ -464,6 +464,11 @@ class MockApplication(QObject):
         if on_complete:
             on_complete()
 
+    def start_refresh_timer(self):
+        # MainWindow restarts the timer after a settings import. Nothing is
+        # refreshed on a timer here.
+        pass
+
     def exit(self, code=0):
         # MainWindow quits the application when it closes for good. The
         # capture script decides for itself when to stop.

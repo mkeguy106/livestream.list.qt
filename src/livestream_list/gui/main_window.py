@@ -1,9 +1,11 @@
 """Main window and UI components for the Qt application."""
 
 import fnmatch
+import json
 import logging
 import subprocess
 import threading
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
@@ -20,6 +22,7 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
     QApplication,
     QCheckBox,
@@ -66,6 +69,203 @@ if TYPE_CHECKING:
     from .app import Application
 
 logger = logging.getLogger(__name__)
+
+WIKI_URL = "https://github.com/mkeguy106/livestream.list.qt/wiki"
+
+
+def _count(n: int, singular: str, plural: str | None = None) -> str:
+    """ "1 channel", "3 channels"."""
+    return f"{n} {singular if n == 1 else plural or singular + 's'}"
+
+
+def ask(
+    parent: QWidget | None,
+    title: str,
+    text: str,
+    buttons: list[str],
+    *,
+    default: str | None = None,
+    cancel: str = "Cancel",
+    icon: QMessageBox.Icon = QMessageBox.Icon.Question,
+) -> str:
+    """Ask a question whose answers are buttons that name what they do.
+
+    Returns the label of the button that was clicked. Closing the box, or
+    pressing Escape, counts as ``cancel`` whether or not there is a button
+    with that label.
+
+    The text is shown literally. Message texts here carry channel names, file
+    contents and error strings, and a QMessageBox would otherwise render
+    anything that looks like HTML.
+    """
+    box = QMessageBox(parent)
+    box.setIcon(icon)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    made: dict[str, QAbstractButton] = {}
+    for label in buttons:
+        role = (
+            QMessageBox.ButtonRole.RejectRole
+            if label == cancel
+            else (QMessageBox.ButtonRole.AcceptRole)
+        )
+        made[label] = box.addButton(label, role)
+    if cancel in made:
+        box.setEscapeButton(made[cancel])
+    default_button = made.get(default or buttons[0])
+    if isinstance(default_button, QPushButton):
+        box.setDefaultButton(default_button)
+    box.exec()
+    clicked = box.clickedButton()
+    for label, button in made.items():
+        if clicked == button:
+            return label
+    return cancel
+
+
+def tell(
+    parent: QWidget | None,
+    title: str,
+    text: str,
+    icon: QMessageBox.Icon = QMessageBox.Icon.Information,
+) -> None:
+    """Show a message with a single OK button. The text is shown literally."""
+    ask(parent, title, text, ["OK"], cancel="OK", icon=icon)
+
+
+# --- Reading an export file -------------------------------------------------------
+
+
+class ImportFileError(Exception):
+    """The chosen file cannot be imported. The message is a sentence for the user."""
+
+
+@dataclass
+class ImportFile:
+    """What an export file holds, checked in full before anything is applied."""
+
+    # Each channel with whether the file marked it for auto-play. The channels
+    # themselves never carry that mark: see MainWindow._import_from_file.
+    channels: list[tuple[Channel, bool]] = field(default_factory=list)
+    settings: dict[str, Any] | None = None
+    # Entries left out: platforms this version does not know, by the name the
+    # file used, and entries that are not channel entries at all.
+    unknown_platforms: list[str] = field(default_factory=list)
+    unreadable_entries: int = 0
+
+
+def _not_an_export(reason: str) -> ImportFileError:
+    return ImportFileError(
+        f"This file is not a Livestream List export ({reason}). "
+        "Choose a file that was saved with File > Export."
+    )
+
+
+def read_import_file(file_path: str) -> ImportFile:
+    """Read and check an export file without changing anything.
+
+    Raises ImportFileError when the file is not an export at all. Single
+    entries that cannot be used (an unknown platform, as in a file written by
+    a newer version, or something that is not a channel entry) are left out
+    and counted, the same way the channel list on disk is loaded.
+    """
+    try:
+        # utf-8-sig: a file that went through a Windows editor may start with a BOM
+        with open(file_path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except OSError as e:
+        raise ImportFileError(f"The file could not be opened ({e.strerror or e}).") from e
+    except ValueError as e:  # not JSON, or not text at all
+        raise _not_an_export("it is not valid JSON") from e
+
+    if not isinstance(data, dict):
+        raise _not_an_export("it does not have the layout of an export")
+    raw_channels = data.get("channels", [])
+    if not isinstance(raw_channels, list):
+        raise _not_an_export("its channel list is not a list")
+    raw_settings = data.get("settings")
+    if raw_settings is not None and not isinstance(raw_settings, dict):
+        raise _not_an_export("its settings are not in the expected form")
+
+    contents = ImportFile(settings=raw_settings)
+    seen: set[str] = set()
+    for entry in raw_channels:
+        if not isinstance(entry, dict):
+            contents.unreadable_entries += 1
+            continue
+        channel_id = entry.get("channel_id")
+        platform_value = entry.get("platform")
+        if not isinstance(channel_id, str) or not channel_id.strip():
+            contents.unreadable_entries += 1
+            continue
+        if not isinstance(platform_value, str):
+            contents.unreadable_entries += 1
+            continue
+        try:
+            platform = StreamPlatform(platform_value)
+        except ValueError:
+            contents.unknown_platforms.append(platform_value)
+            continue
+        display_name = entry.get("display_name")
+        channel = Channel(
+            channel_id=channel_id.strip(),
+            platform=platform,
+            display_name=display_name if isinstance(display_name, str) else None,
+            favorite=entry.get("favorite") is True,
+            dont_notify=entry.get("dont_notify") is True,
+        )
+        if channel.unique_key in seen:
+            continue
+        seen.add(channel.unique_key)
+        contents.channels.append((channel, entry.get("auto_launch") is True))
+
+    if not contents.channels and contents.settings is None:
+        if raw_channels:
+            raise _not_an_export("none of its channel entries could be read")
+        raise _not_an_export("it contains no channels and no settings")
+    return contents
+
+
+# Kinds of setting a file may contain that are never imported, by the prefix
+# or name apply_imported_settings() reports. Window geometry is refused too,
+# but it is not something the user would expect to travel, so it has no entry
+# and is never mentioned.
+_NEVER_IMPORTED_KINDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "program paths or arguments",
+        (
+            "streamlink.path",
+            "streamlink.player",
+            "streamlink.player_args",
+            "streamlink.additional_args",
+        ),
+    ),
+    ("folders", ("streamlink.record_directory", "logging.log_directory")),
+    (
+        "sound file locations",
+        ("notifications.custom_sound_path", "notifications.mention_custom_sound_path"),
+    ),
+    ("logins", ("twitch.", "youtube.", "kick.", "chaturbate.")),
+)
+
+
+def never_imported_sentence(refused: list[str]) -> str:
+    """One sentence about the settings an import leaves alone.
+
+    ``refused`` is what apply_imported_settings() returned: the dotted names of
+    the fields the file tried to set. They are turned into everyday words; a
+    settings-file field name means nothing to the person reading the message.
+    """
+    kinds = [
+        kind
+        for kind, names in _NEVER_IMPORTED_KINDS
+        if any(name.startswith(names) for name in refused)
+    ]
+    if not kinds:
+        return "Program paths and arguments, folders and logins are never imported."
+    listed = kinds[0] if len(kinds) == 1 else ", ".join(kinds[:-1]) + " and " + kinds[-1]
+    return f"The file also set {listed}. Those are never imported, so yours were left as they are."
 
 
 class _WhisperBanner(QWidget):
@@ -623,6 +823,12 @@ class MainWindow(QMainWindow):
         self._favorites_action.setChecked(self.app.settings.favorites_only)
         self._auto_launch_action.setChecked(self.app.settings.auto_launch_only)
         self.sort_combo.setCurrentIndex(self.app.settings.sort_mode.value)
+        # Toolbar buttons that mirror a setting. Preferences ("Reset to
+        # Defaults") and an import both change these behind the buttons' backs.
+        self.preview_btn.setChecked(self.app.settings.streamlink.preview_on_hover)
+        self.auto_play_btn.setChecked(self.app.settings.streamlink.auto_play_enabled)
+        self._update_auto_play_button_style()
+        self._update_style_btn()
         # Invalidate delegate cache in case layout settings changed
         if self._stream_delegate:
             self._stream_delegate.invalidate_size_cache()
@@ -937,6 +1143,15 @@ class MainWindow(QMainWindow):
     def _on_refresh(self) -> None:
         """Handle refresh action."""
         self.set_status("Refreshing...")
+        self._refresh_with_status()
+
+    def _refresh_with_status(self) -> None:
+        """Check every channel now, and say "Ready" when that is done.
+
+        If the refresh had problems the application reports them right after
+        this callback (see Application._start_refresh), so they are what the
+        status bar ends up showing.
+        """
         self.app.refresh(on_complete=lambda: self.set_status("Ready"))
 
     def _zoom_in(self) -> None:
@@ -1515,144 +1730,230 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def show_import_dialog(self) -> None:
-        """Show the import dialog."""
+        """Pick an export file and import it."""
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "Import Channels", "", "JSON Files (*.json);;All Files (*)"
+            self, "Import Channels and Settings", "", "JSON Files (*.json);;All Files (*)"
         )
         if file_path:
             self._import_from_file(file_path)
 
     def _import_from_file(self, file_path: str) -> None:
-        """Import channels and settings from a file."""
-        import json
+        """Import the channels, and if the user says so the settings, from an export file.
 
-        from ..core.settings import Settings
+        An export is something people hand to each other as "my channel
+        list", so the file is treated as untrusted:
 
+        - It is read and checked in full before anything changes.
+        - Settings are only imported when the user asks for them, and only
+          through apply_imported_settings(), which never takes program paths
+          or arguments, folders or logins from a file.
+        - Imported channels are never marked for auto-play, so a file cannot
+          make anything start by itself.
+        """
         try:
-            with open(file_path) as f:
-                data = json.load(f)
+            contents = read_import_file(file_path)
+        except ImportFileError as e:
+            tell(self, "Import Failed", f"Nothing was imported. {e}", QMessageBox.Icon.Warning)
+            return
 
-            channels_data = data.get("channels", [])
-            imported = 0
+        import_settings = False
+        if contents.settings is not None:
+            answer = self._ask_what_to_import(len(contents.channels))
+            if answer is None:
+                return
+            import_settings = answer
 
-            for ch_data in channels_data:
-                platform = StreamPlatform(ch_data["platform"])
-                channel = Channel(
-                    channel_id=ch_data["channel_id"],
-                    platform=platform,
-                    display_name=ch_data.get("display_name"),
-                    favorite=ch_data.get("favorite", False),
-                    auto_launch=ch_data.get("auto_launch", False),
-                    dont_notify=ch_data.get("dont_notify", False),
-                )
-
-                if self.app.monitor and self.app.monitor.add_channel_direct(channel):
-                    imported += 1
-
-            # Import settings if present
-            settings_imported = False
-            if "settings" in data:
-                imported_settings = data["settings"]
-                # Preserve current auth tokens/cookies — merge non-secret platform
-                # fields from the import while keeping current secrets intact
-                current = self.app.settings._to_dict()
-                for platform_key in ("twitch", "youtube", "kick", "chaturbate"):
-                    current_plat = current.get(platform_key, {})
-                    imported_plat = imported_settings.get(platform_key, {})
-                    # Start from current (has secrets), overlay imported non-secrets
-                    merged = dict(current_plat)
-                    for k, v in imported_plat.items():
-                        if k not in (
-                            "access_token",
-                            "refresh_token",
-                            "browser_auth_token",
-                            "cookies",
-                            "api_key",
-                            "client_id",
-                            "client_secret",
-                        ):
-                            merged[k] = v
-                    imported_settings[platform_key] = merged
-                # Merge window: keep current geometry but import preferences
-                current_window = current.get("window", {})
-                imported_window = imported_settings.get("window", {})
-                if "always_on_top" in imported_window:
-                    current_window["always_on_top"] = imported_window["always_on_top"]
-                imported_settings["window"] = current_window
-                # Also preserve close_to_tray_asked state
-                imported_settings["close_to_tray_asked"] = self.app.settings.close_to_tray_asked
-                # Apply imported settings
-                new_settings = Settings._from_dict(imported_settings)
-                # Copy all importable fields to current settings
-                for field_name in [
-                    # General
-                    "refresh_interval",
-                    "minimize_to_tray",
-                    "start_minimized",
-                    "check_for_updates",
-                    "autostart",
-                    "close_to_tray",
-                    "emote_cache_mb",
-                    # UI
-                    "sort_mode",
-                    "hide_offline",
-                    "favorites_only",
-                    "auto_launch_only",
-                    "ui_style",
-                    "platform_colors",
-                    "font_size",
-                    # Appearance / theme
-                    "theme_mode",
-                    "custom_theme_slug",
-                    "custom_theme_base",
-                    # Platform non-secret settings
-                    "twitch",
-                    "youtube",
-                    "kick",
-                    "chaturbate",
-                    # Feature settings
-                    "streamlink",
-                    "notifications",
-                    "chat",
-                    "channel_info",
-                    "channel_icons",
-                    "performance",
-                    "logging",
-                ]:
-                    if hasattr(new_settings, field_name):
-                        setattr(self.app.settings, field_name, getattr(new_settings, field_name))
-                self.app.save_settings()
-                # Apply imported logging settings immediately
-                from ..main import configure_file_logging
-
-                configure_file_logging(
-                    enabled=self.app.settings.logging.enabled,
-                    log_directory=self.app.settings.logging.log_directory,
-                    log_level=self.app.settings.logging.log_level,
-                )
-                settings_imported = True
-
+        monitor = self.app.monitor
+        added = 0
+        auto_play_dropped = 0
+        if monitor:
+            for channel, marked_for_auto_play in contents.channels:
+                if monitor.add_channel_direct(channel):
+                    added += 1
+                    auto_play_dropped += marked_for_auto_play
+        if added:
             self.app.save_channels()
-            self.refresh_stream_list()
 
-            if imported > 0:
-                # Trigger refresh to check stream status of newly imported channels
-                msg = f"Imported {imported} channels"
-                if settings_imported:
-                    msg += " and settings"
-                self.set_status(f"{msg}. Checking stream status...")
-                self.app.refresh(on_complete=lambda: self.set_status("Ready"))
-            elif settings_imported:
-                QMessageBox.information(
-                    self,
-                    "Import Complete",
-                    "Settings imported. No new channels.",
-                )
+        settings_notes: list[str] = []
+        if import_settings and contents.settings is not None:
+            settings_notes = self._apply_imported_settings(contents.settings)
+
+        self.refresh_stream_list()
+        if added:
+            self.set_status(f"Imported {_count(added, 'channel')}. Checking stream status...")
+            self._refresh_with_status()
+
+        tell(
+            self,
+            "Import Complete",
+            self._import_summary(contents, added, auto_play_dropped, settings_notes),
+        )
+
+    def _ask_what_to_import(self, channel_count: int) -> bool | None:
+        """Ask whether to take the settings in a file. None means cancel."""
+        about_settings = (
+            "Importing the settings replaces your current preferences (appearance, playback "
+            "options, notifications and chat) with the ones in the file, and cannot be undone. "
+            "Program paths and arguments, folders and logins are never imported."
+        )
+        if channel_count == 0:
+            answer = ask(
+                self,
+                "Import Settings",
+                f"This file contains saved settings and no channels.\n\n{about_settings}",
+                ["Import Settings", "Cancel"],
+                default="Cancel",
+            )
+            return True if answer == "Import Settings" else None
+        answer = ask(
+            self,
+            "Import Channels and Settings",
+            f"This file contains {_count(channel_count, 'channel')} and saved settings. "
+            f"What do you want to import?\n\n{about_settings}",
+            ["Import Channels Only", "Import Channels and Settings", "Cancel"],
+            default="Import Channels Only",
+        )
+        if answer == "Import Channels Only":
+            return False
+        if answer == "Import Channels and Settings":
+            return True
+        return None
+
+    def _apply_imported_settings(self, data: dict[str, Any]) -> list[str]:
+        """Take the preferences from an export file and bring the app in line with them.
+
+        Returns sentences for the result message about what was left alone.
+        """
+        from ..core.settings import apply_imported_settings
+
+        settings = self.app.settings
+        theme_before = (
+            settings.theme_mode,
+            settings.custom_theme_slug,
+            settings.custom_theme_base,
+        )
+        logging_before = (settings.logging.enabled, settings.logging.log_level)
+        autostart_before = settings.autostart
+
+        refused = apply_imported_settings(settings, data)
+
+        # "Launch on login" lives in the desktop (an autostart entry or a
+        # registry key); this field only mirrors it. Nothing here changes the
+        # desktop, so the mirror stays as it was.
+        settings.autostart = autostart_before
+
+        notes: list[str] = []
+        wanted_theme = settings.custom_theme_slug
+        if not self._load_theme_from_settings(fallback=theme_before):
+            notes.append(
+                f'The theme "{wanted_theme}" is not installed here, so your theme was kept.'
+            )
+        notes.append(never_imported_sentence(refused))
+
+        self.app.save_settings()
+        if (settings.logging.enabled, settings.logging.log_level) != logging_before:
+            from ..main import configure_file_logging
+
+            configure_file_logging(
+                enabled=settings.logging.enabled,
+                log_directory=settings.logging.log_directory,
+                log_level=settings.logging.log_level,
+            )
+
+        # Everything that shows or acts on a setting: menus, toolbar, theme,
+        # row layout, the tray tick, the refresh timer, and the chat side.
+        self._apply_settings()
+        self._always_on_top_action.setChecked(settings.window.always_on_top)
+        self.app.start_refresh_timer()
+        chat_manager = self.app.chat_manager
+        if chat_manager:
+            chat_manager.set_emote_cache_limit(settings.emote_cache_mb)
+            chat_manager.update_chat_logging_settings(settings.chat.logging)
+        chat_window = getattr(self.app, "_chat_window", None)
+        if chat_window:
+            chat_window.update_tab_style()
+            chat_window.update_animation_state()
+            chat_window.update_banner_settings()
+            chat_window.update_metrics_bar()
+            chat_window.update_spellcheck()
+        return notes
+
+    def _load_theme_from_settings(self, fallback: tuple[ThemeMode, str, str]) -> bool:
+        """Make the theme named in settings the active one.
+
+        Returns False, with the three theme settings put back to ``fallback``,
+        when settings name a custom theme that does not exist on this machine
+        (themes are files of their own and do not travel in an export).
+        """
+        from ..core.theme_data import list_all_themes, theme_data_to_theme_colors
+
+        settings = self.app.settings
+        found = True
+        if settings.theme_mode == ThemeMode.CUSTOM:
+            theme_data = next(
+                (td for td in list_all_themes() if td.slug == settings.custom_theme_slug),
+                None,
+            )
+            if theme_data is None:
+                found = False
+                (
+                    settings.theme_mode,
+                    settings.custom_theme_slug,
+                    settings.custom_theme_base,
+                ) = fallback
             else:
-                QMessageBox.information(self, "Import Complete", "No new channels imported.")
+                ThemeManager.set_custom_theme(theme_data_to_theme_colors(theme_data))
+                settings.custom_theme_base = theme_data.base
+        ThemeManager.set_settings(settings)
+        ThemeManager.invalidate_cache()
+        self._populate_theme_menu()
+        return found
 
-        except Exception as e:
-            QMessageBox.critical(self, "Import Error", f"Failed to import: {e}")
+    @staticmethod
+    def _import_summary(
+        contents: ImportFile, added: int, auto_play_dropped: int, settings_notes: list[str]
+    ) -> str:
+        """What an import did and what it left out, in sentences."""
+        in_file = len(contents.channels)
+        already = in_file - added
+        parts: list[str] = []
+        if added and already:
+            were = "was" if already == 1 else "were"
+            parts.append(
+                f"Added {_count(added, 'new channel')}. {already} {were} already in your list."
+            )
+        elif added:
+            parts.append(f"Added {_count(added, 'channel')}.")
+        elif in_file == 1:
+            parts.append("No channels were added: the one in the file is already in your list.")
+        elif in_file:
+            parts.append(f"No channels were added: all {in_file} are already in your list.")
+
+        if contents.unknown_platforms:
+            n = len(contents.unknown_platforms)
+            names = ", ".join(sorted({name[:40] for name in contents.unknown_platforms}))
+            parts.append(
+                f"{_count(n, 'channel')} {'was' if n == 1 else 'were'} skipped because this "
+                f"version does not support {'its' if n == 1 else 'their'} platform ({names})."
+            )
+        if contents.unreadable_entries:
+            n = contents.unreadable_entries
+            parts.append(
+                f"{_count(n, 'entry', 'entries')} {'was' if n == 1 else 'were'} skipped because "
+                f"{'it' if n == 1 else 'they'} could not be read."
+            )
+        if auto_play_dropped:
+            parts.append(
+                f"Auto-play was left off for the {_count(auto_play_dropped, 'channel')} that "
+                "had it on in the file, so that nothing starts playing by itself. Turn it on "
+                "for a channel with its A button."
+            )
+
+        if settings_notes:
+            parts.append(" ".join(["Settings were imported.", *settings_notes]))
+        elif contents.settings is not None:
+            parts.append("The settings in the file were not imported.")
+        return "\n\n".join(parts)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         """Handle window close event."""
@@ -1951,7 +2252,7 @@ class MainWindow(QMainWindow):
         dialog = TrashDialog(self, self.app.monitor)
         dialog.exec()
         if dialog.restored_any:
-            self.app.refresh(on_complete=lambda: self.set_status("Ready"))
+            self._refresh_with_status()
             self.refresh_stream_list()
 
     def _toggle_always_on_top(self, checked: bool) -> None:
