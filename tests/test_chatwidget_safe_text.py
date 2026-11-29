@@ -20,6 +20,8 @@ from test_chatwidget_support import (  # noqa: F401
     make_livestream,
     make_message,
     make_widget,
+    no_real_browser,
+    pump,
     qapp,
 )
 
@@ -223,6 +225,20 @@ def test_clicking_a_link_opens_it_off_the_gui_thread(
     )
     _click_first_row(widget)
     assert opened == ["https://evil.example/login"]
+
+
+def test_link_click_goes_through_the_shared_url_helper(
+    chat_env: Any, monkeypatch: pytest.MonkeyPatch, no_real_browser: list[str]
+) -> None:
+    # Nothing patched in the widget here: the click runs the real open_url(),
+    # which hands the URL to the browser on its own thread. The browser launch
+    # itself is the only thing replaced (see no_real_browser).
+    widget = _shown_widget_with(
+        chat_env, make_message("see https://evil.example/login"), monkeypatch
+    )
+    _click_first_row(widget)
+    assert pump(chat_env, lambda: bool(no_real_browser))
+    assert no_real_browser == ["https://evil.example/login"]
 
 
 def test_links_in_a_moderated_message_do_not_open(

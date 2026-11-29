@@ -12,6 +12,7 @@ from test_chatwidget_support import (  # noqa: F401
     make_message,
     make_settings,
     make_widget,
+    no_real_browser,
     qapp,
 )
 

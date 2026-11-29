@@ -20,6 +20,7 @@ from test_chatwidget_support import (  # noqa: F401
     chat_env,
     drain_deferred_deletes,
     make_widget,
+    no_real_browser,
     pump,
     qapp,
 )

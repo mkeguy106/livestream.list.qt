@@ -39,6 +39,28 @@ def qapp() -> Any:
     return app
 
 
+@pytest.fixture(autouse=True)
+def no_real_browser(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Stop any test from opening a tab in the developer's real browser.
+
+    Applies to every module that imports it. Link clicks and "open in
+    browser" paths end in ``webbrowser.open``; a test that reaches one, on
+    this code or on an older checkout, must not act on the desktop. Returns
+    the URLs that would have been opened.
+    """
+    import webbrowser
+
+    opened: list[str] = []
+
+    def fake_open(url: str, *args: Any, **kwargs: Any) -> bool:
+        opened.append(url)
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", fake_open)
+    monkeypatch.setattr("livestream_list.core.urls._open", opened.append)
+    return opened
+
+
 @pytest.fixture
 def chat_env(qapp: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     """A QApplication plus an isolated HOME/XDG tree."""
