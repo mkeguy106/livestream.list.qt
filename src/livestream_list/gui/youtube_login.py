@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -327,20 +328,26 @@ def _get_chromium_key(keyring_label: str) -> bytes:
     return key
 
 
-def _decrypt_chromium_value(encrypted: bytes, key: bytes) -> str:
-    """Decrypt a Chromium cookie value.
+def _decrypt_chromium_value(encrypted: bytes, key: bytes, host_key: str = "") -> str:
+    """Decrypt a Chromium cookie value. Returns "" when it cannot be decrypted.
 
-    Chromium on Linux uses v10/v11 prefix + AES-128-CBC.
+    Chromium on Linux uses a v10/v11 prefix + AES-128-CBC with PKCS7 padding.
     IV is 16 bytes of space (0x20).
-    v11 includes a 32-byte internal prefix in the plaintext that must be stripped.
+
+    Since Chrome 130 (cookie database version 24) the plaintext starts with
+    SHA-256(host_key), whichever version prefix the value carries; older
+    values have no such prefix. Pass ``host_key`` and the prefix is recognised
+    by its content, so neither format loses or gains 32 bytes.
+
+    A wrong key (a keyring entry that does not belong to this cookie database)
+    produces noise, not an error. The padding and the text are therefore
+    checked strictly: noise must come back as "", never as a value.
     """
     if not encrypted:
         return ""
 
     # Check for version prefix
-    version = None
     if encrypted[:3] in (b"v10", b"v11"):
-        version = encrypted[:3]
         encrypted = encrypted[3:]
     else:
         # Not encrypted, return as-is
@@ -361,22 +368,23 @@ def _decrypt_chromium_value(encrypted: bytes, key: bytes) -> str:
         decryptor = cipher.decryptor()
         decrypted = decryptor.update(encrypted) + decryptor.finalize()
 
-        # Remove PKCS7 padding
-        if decrypted:
-            pad_len = decrypted[-1]
-            if 0 < pad_len <= 16:
-                decrypted = decrypted[:-pad_len]
-
-        # v11 format includes a 32-byte internal prefix in the plaintext
-        if version == b"v11" and len(decrypted) > 32:
-            decrypted = decrypted[32:]
-
-        result = decrypted.decode("utf-8", errors="replace")
-
-        # Validate: if more than 25% non-printable chars, decryption likely failed
-        if result and sum(1 for c in result if not c.isprintable()) > len(result) * 0.25:
+        # Remove PKCS7 padding. Every padding byte must hold the padding
+        # length; with the wrong key that is true for about 1 value in 256.
+        pad_len = decrypted[-1]
+        if not 1 <= pad_len <= 16 or decrypted[-pad_len:] != bytes([pad_len]) * pad_len:
             return ""
+        decrypted = decrypted[:-pad_len]
 
+        if host_key:
+            host_hash = hashlib.sha256(host_key.encode("utf-8")).digest()
+            if decrypted.startswith(host_hash):
+                decrypted = decrypted[len(host_hash) :]
+
+        # Strict decoding: errors="replace" would turn noise into U+FFFD,
+        # which counts as printable and used to pass for a cookie value.
+        result = decrypted.decode("utf-8")
+        if not result.isprintable():
+            return ""
         return result
     except Exception as e:
         logger.debug(f"Cookie decryption failed: {e}")
@@ -430,17 +438,17 @@ def _read_chromium_cookies(db_path: str, key: bytes) -> dict[str, str]:
         domain_clauses = " OR ".join("host_key LIKE ?" for _ in COOKIE_DOMAINS)
         domain_params = [f"%{d}" for d in COOKIE_DOMAINS]
         cursor.execute(
-            f"SELECT name, encrypted_value, value FROM cookies WHERE {domain_clauses}",
+            f"SELECT name, encrypted_value, value, host_key FROM cookies WHERE {domain_clauses}",
             domain_params,
         )
-        for name, encrypted_value, plain_value in cursor.fetchall():
+        for name, encrypted_value, plain_value, host_key in cursor.fetchall():
             if not name:
                 continue
             # Try plain value first (older Chrome versions)
             if plain_value:
                 cookies[name] = plain_value
             elif encrypted_value:
-                decrypted = _decrypt_chromium_value(encrypted_value, key)
+                decrypted = _decrypt_chromium_value(encrypted_value, key, host_key or "")
                 if decrypted:
                     cookies[name] = decrypted
         conn.close()
@@ -1073,7 +1081,23 @@ def _extract_cookies_headless_flatpak(browser_id: str) -> tuple[str | None, str 
 # Twitch auth-token cookie extraction
 # ---------------------------------------------------------------------------
 
-_TWITCH_DOMAINS = {".twitch.tv", "twitch.tv"}
+# A Twitch auth-token is 30 lowercase letters and digits. Anything else (a
+# value decrypted with the wrong key, a truncated or prefixed value) is not a
+# token, and is refused here rather than stored and sent on every stream launch.
+_TWITCH_TOKEN_RE = re.compile(r"[a-z0-9]{30}")
+
+
+def is_twitch_auth_token(value: object) -> bool:
+    """True when ``value`` has the shape of a Twitch ``auth-token`` cookie."""
+    return isinstance(value, str) and _TWITCH_TOKEN_RE.fullmatch(value) is not None
+
+
+def _is_twitch_host(host: object) -> bool:
+    """True for twitch.tv and its subdomains (exact or dot-suffix, never substring)."""
+    if not isinstance(host, str):
+        return False
+    host = host.lower().lstrip(".")
+    return host == "twitch.tv" or host.endswith(".twitch.tv")
 
 
 def _read_twitch_firefox(db_path: str) -> str | None:
@@ -1083,17 +1107,15 @@ def _read_twitch_firefox(db_path: str) -> str | None:
     try:
         shutil.copy2(db_path, tmp_path)
         conn = sqlite3.connect(tmp_path)
-        cursor = conn.cursor()
-        clauses = " OR ".join("host LIKE ?" for _ in _TWITCH_DOMAINS)
-        params = [f"%{d}" for d in _TWITCH_DOMAINS]
-        cursor.execute(
-            f"SELECT value FROM moz_cookies WHERE name = 'auth-token' AND ({clauses})",
-            params,
-        )
-        row = cursor.fetchone()
-        conn.close()
-        if row and row[0]:
-            return str(row[0])
+        try:
+            rows = conn.execute(
+                "SELECT host, value FROM moz_cookies WHERE name = 'auth-token'"
+            ).fetchall()
+        finally:
+            conn.close()
+        for host, value in rows:
+            if _is_twitch_host(host) and is_twitch_auth_token(value):
+                return str(value)
     except Exception as e:
         logger.error(f"Failed to read Twitch cookie from Firefox: {e}")
     finally:
@@ -1109,23 +1131,18 @@ def _read_twitch_chromium(db_path: str, keyring_label: str) -> str | None:
         key = _get_chromium_key(keyring_label)
         shutil.copy2(db_path, tmp_path)
         conn = sqlite3.connect(tmp_path)
-        cursor = conn.cursor()
-        clauses = " OR ".join("host_key LIKE ?" for _ in _TWITCH_DOMAINS)
-        params = [f"%{d}" for d in _TWITCH_DOMAINS]
-        cursor.execute(
-            f"SELECT encrypted_value, value FROM cookies WHERE name = 'auth-token' AND ({clauses})",
-            params,
-        )
-        row = cursor.fetchone()
-        conn.close()
-        if row:
-            encrypted_value, plain_value = row
-            if plain_value:
-                return str(plain_value)
-            if encrypted_value:
-                decrypted = _decrypt_chromium_value(encrypted_value, key)
-                if decrypted:
-                    return decrypted
+        try:
+            rows = conn.execute(
+                "SELECT host_key, encrypted_value, value FROM cookies WHERE name = 'auth-token'"
+            ).fetchall()
+        finally:
+            conn.close()
+        for host_key, encrypted_value, plain_value in rows:
+            if not _is_twitch_host(host_key):
+                continue
+            token = plain_value or _decrypt_chromium_value(encrypted_value or b"", key, host_key)
+            if is_twitch_auth_token(token):
+                return str(token)
     except Exception as e:
         logger.error(f"Failed to read Twitch cookie from Chromium: {e}")
     finally:
@@ -1151,7 +1168,8 @@ def extract_twitch_auth_token() -> str | None:
     """Extract the Twitch auth-token cookie from any available browser.
 
     Tries all detected browsers and returns the first valid token found.
-    Returns None if no token could be found.
+    Returns None if no token could be found. A value that does not look like
+    a token is never returned, whichever reader produced it.
     """
     if _is_flatpak():
         return _extract_twitch_auth_token_flatpak()
@@ -1161,7 +1179,7 @@ def extract_twitch_auth_token() -> str | None:
         try:
             # Try yt-dlp first (handles encrypted Firefox cookies)
             token = _read_twitch_token_via_ytdlp(_browser_id)
-            if token:
+            if is_twitch_auth_token(token):
                 logger.info(f"Found Twitch auth-token in {_display_name} via yt-dlp")
                 return token
             # Fallback to direct SQLite reading
@@ -1169,9 +1187,11 @@ def extract_twitch_auth_token() -> str | None:
                 token = _read_twitch_firefox(db_path)
             else:
                 token = _read_twitch_chromium(db_path, keyring_label)
-            if token:
+            if is_twitch_auth_token(token):
                 logger.info(f"Found Twitch auth-token in {_display_name}")
                 return token
+            if token:
+                logger.warning(f"Ignored a malformed Twitch auth-token from {_display_name}")
         except Exception as e:
             logger.debug(f"Could not read Twitch cookie from {_display_name}: {e}")
     return None
@@ -1180,13 +1200,25 @@ def extract_twitch_auth_token() -> str | None:
 _TWITCH_HOST_SCRIPT = r"""
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
 import tempfile
 import configparser
 
-TWITCH_DOMAINS = {".twitch.tv", "twitch.tv"}
+# Keep in step with is_twitch_auth_token() and _is_twitch_host() in the app.
+TOKEN_RE = re.compile(r"[a-z0-9]{30}")
+
+def is_token(value):
+    return isinstance(value, str) and TOKEN_RE.fullmatch(value) is not None
+
+def is_twitch_host(host):
+    if not isinstance(host, str):
+        return False
+    host = host.lower().lstrip(".")
+    return host == "twitch.tv" or host.endswith(".twitch.tv")
+
 BROWSERS = [
     ("chrome", "Google Chrome", "chromium",
      [".config/google-chrome/Default/Cookies",
@@ -1264,16 +1296,15 @@ def read_firefox_token(db_path):
     try:
         shutil.copy2(db_path, tmp)
         conn = sqlite3.connect(tmp)
-        cur = conn.cursor()
-        clauses = " OR ".join("host LIKE ?" for _ in TWITCH_DOMAINS)
-        params = [f"%{d}" for d in TWITCH_DOMAINS]
-        cur.execute(
-            f"SELECT value FROM moz_cookies WHERE name='auth-token' AND ({clauses})", params
-        )
-        row = cur.fetchone()
-        conn.close()
-        if row and row[0]:
-            return row[0]
+        try:
+            rows = conn.execute(
+                "SELECT host, value FROM moz_cookies WHERE name='auth-token'"
+            ).fetchall()
+        finally:
+            conn.close()
+        for host, value in rows:
+            if is_twitch_host(host) and is_token(value):
+                return value
     finally:
         os.unlink(tmp)
     return None
@@ -1313,57 +1344,63 @@ def read_chromium_token(db_path, keyring_label):
     try:
         shutil.copy2(db_path, tmp)
         conn = sqlite3.connect(tmp)
-        cur = conn.cursor()
-        clauses = " OR ".join("host_key LIKE ?" for _ in TWITCH_DOMAINS)
-        params = [f"%{d}" for d in TWITCH_DOMAINS]
-        cur.execute(
-            f"SELECT encrypted_value, value FROM cookies "
-            f"WHERE name='auth-token' AND ({clauses})",
-            params,
-        )
-        row = cur.fetchone()
-        conn.close()
-        if row:
-            enc_val, plain_val = row
-            if plain_val:
-                return plain_val
-            if enc_val and enc_val[:3] in (b"v10", b"v11"):
-                version = enc_val[:3]
-                enc_val = enc_val[3:]
-                if len(enc_val) >= 16:
-                    from cryptography.hazmat.primitives.ciphers import (
-                        Cipher, algorithms, modes,
-                    )
-                    iv = b" " * 16
-                    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
-                    dec = cipher.decryptor()
-                    decrypted = dec.update(enc_val) + dec.finalize()
-                    if decrypted:
-                        pad_len = decrypted[-1]
-                        if 0 < pad_len <= 16:
-                            decrypted = decrypted[:-pad_len]
-                    if version == b"v11" and len(decrypted) > 32:
-                        decrypted = decrypted[32:]
-                    return decrypted.decode("utf-8", errors="replace")
+        try:
+            rows = conn.execute(
+                "SELECT host_key, encrypted_value, value FROM cookies WHERE name='auth-token'"
+            ).fetchall()
+        finally:
+            conn.close()
+        for host_key, enc_val, plain_val in rows:
+            if not is_twitch_host(host_key):
+                continue
+            token = plain_val or decrypt(enc_val, key, host_key)
+            if is_token(token):
+                return token
     finally:
         os.unlink(tmp)
     return None
 
-for bid, name, btype, paths, klabel in BROWSERS:
+def decrypt(enc_val, key, host_key):
+    # Mirrors _decrypt_chromium_value() in the app: strict padding, strict
+    # UTF-8, and the SHA-256(host_key) prefix of Chrome 130+ recognised by
+    # content. A wrong key must give None, never noise.
+    if not enc_val or enc_val[:3] not in (b"v10", b"v11"):
+        return None
+    enc_val = enc_val[3:]
+    if len(enc_val) < 16:
+        return None
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        dec = Cipher(algorithms.AES(key), modes.CBC(b" " * 16)).decryptor()
+        decrypted = dec.update(enc_val) + dec.finalize()
+        pad_len = decrypted[-1]
+        if not 1 <= pad_len <= 16 or decrypted[-pad_len:] != bytes([pad_len]) * pad_len:
+            return None
+        decrypted = decrypted[:-pad_len]
+        host_hash = hashlib.sha256(host_key.encode("utf-8")).digest()
+        if decrypted.startswith(host_hash):
+            decrypted = decrypted[len(host_hash):]
+        return decrypted.decode("utf-8")
+    except Exception:
+        return None
+
+def read_token(bid, btype, paths, klabel):
     if btype == "firefox":
         db = find_firefox_cookies(bid)
-        if db:
-            token = read_firefox_token(db)
-            if token:
-                print(json.dumps({"token": token}))
-                sys.exit(0)
-    else:
-        db = find_chromium_cookies(paths)
-        if db:
-            token = read_chromium_token(db, klabel)
-            if token:
-                print(json.dumps({"token": token}))
-                sys.exit(0)
+        return read_firefox_token(db) if db else None
+    db = find_chromium_cookies(paths)
+    return read_chromium_token(db, klabel) if db else None
+
+for bid, name, btype, paths, klabel in BROWSERS:
+    # One browser failing (corrupt database, missing module, locked file)
+    # must not stop the others from being tried.
+    try:
+        token = read_token(bid, btype, paths, klabel)
+    except Exception:
+        continue
+    if is_token(token):
+        print(json.dumps({"token": token}))
+        sys.exit(0)
 print(json.dumps({"token": None}))
 """
 
@@ -1375,7 +1412,9 @@ def _extract_twitch_auth_token_flatpak() -> str | None:
         return None
     try:
         result = json.loads(output)
-        token = result.get("token")
-        return str(token) if token is not None else None
-    except (json.JSONDecodeError, KeyError):
+    except json.JSONDecodeError:
         return None
+    # The host script validates too, but its output is only text on a pipe:
+    # check again before the value can be stored.
+    token = result.get("token") if isinstance(result, dict) else None
+    return token if is_twitch_auth_token(token) else None
