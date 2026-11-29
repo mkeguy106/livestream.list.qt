@@ -877,8 +877,8 @@ class YouTubeApiClient(BaseApiClient):
                 if not channels:  # Only check on first page
                     if not self._is_logged_in(data):
                         raise ValueError(
-                            "YouTube cookies expired or invalid. "
-                            "Please re-import cookies from your browser."
+                            "Your YouTube login has expired or was not accepted. "
+                            "Log in to YouTube again under Preferences > Accounts."
                         )
 
                 # Parse channels from response

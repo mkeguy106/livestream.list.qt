@@ -219,7 +219,9 @@ class KickChatConnection(BaseChatConnection):
         Uses a lock to prevent concurrent token refresh races.
         """
         if not self._auth_token:
-            self._emit_error("Cannot send messages without Kick authentication")
+            self._emit_error(
+                "Cannot send: not logged in to Kick. Log in under Preferences > Accounts."
+            )
             return False
 
         if not self._broadcaster_user_id and self._session and self._channel_id:
@@ -249,7 +251,10 @@ class KickChatConnection(BaseChatConnection):
                         self._emit_error("Kick server error after token refresh")
                     return False
                 else:
-                    self._emit_error("Authentication expired - please re-login to Kick")
+                    self._emit_error(
+                        "Cannot send: your Kick login has expired. "
+                        "Log in to Kick again under Preferences > Accounts."
+                    )
                     return False
 
         if result == "rate_limited":

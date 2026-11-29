@@ -59,10 +59,12 @@ _REJECTION_NOTICE_IDS = frozenset({"unrecognized_cmd", "no_permission", "unavail
 NOT_CONNECTED_ERROR = "Cannot send: chat is not connected."
 NOT_LOGGED_IN_ERROR = "Cannot send: not logged in to Twitch."
 MISSING_SCOPE_ERROR = (
-    "Cannot send: missing chat:edit scope. Please re-login to Twitch via Preferences."
+    "Cannot send: this Twitch login may not send chat messages. "
+    "Log in to Twitch again under Preferences > Accounts."
 )
 LOGIN_EXPIRED_ERROR = (
-    "Cannot send: your Twitch login is no longer valid. Please re-login to Twitch via Preferences."
+    "Cannot send: your Twitch login is no longer valid. "
+    "Log in to Twitch again under Preferences > Accounts."
 )
 LOGIN_UNVERIFIED_ERROR = "Cannot send: Twitch login could not be verified. Reconnecting to retry."
 
