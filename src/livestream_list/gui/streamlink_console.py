@@ -83,7 +83,9 @@ class StreamlinkConsoleWindow(QMainWindow):
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
-        self.setWindowTitle(f"Streamlink — {channel_name}")
+        # Not "Streamlink": for YouTube and Chaturbate the default is to run
+        # the player directly, and this window shows its output just the same.
+        self.setWindowTitle(f"Player output — {channel_name}")
         self.resize(600, 400)
         self._auto_close = auto_close
         self._has_unrecognized_args = False
@@ -117,7 +119,16 @@ class StreamlinkConsoleWindow(QMainWindow):
             self._has_unrecognized_args = True
 
     def _on_exit(self, exit_code: int) -> None:
-        self._text.appendPlainText(f"\n--- Process exited with code {exit_code} ---")
+        if exit_code == 0:
+            self._text.appendPlainText("\n--- Playback ended ---")
+        else:
+            # Say it in words: this line is what tells the user that the
+            # messages above are worth reading, and why the window is still here.
+            self._text.appendPlainText(
+                f"\n--- Playback stopped with an error (exit code {exit_code}) ---\n"
+                "The messages above say what went wrong. "
+                "This window stays open until you close it."
+            )
         if self._has_unrecognized_args and exit_code == 2:
             self._text.appendPlainText(
                 "\n⚠ Your version of streamlink does not support one or more of the "

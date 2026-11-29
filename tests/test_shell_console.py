@@ -136,8 +136,17 @@ def test_console_shows_output_then_the_exit_line(qapp):
 
     text = window._text.toPlainText()
     assert text.index("first") < text.index("second") < text.index("last")
-    assert "Process exited with code 0" in text
+    assert "Playback ended" in text
+    assert "error" not in text
     assert not window._poll_timer.isActive()
+
+
+def test_console_title_does_not_claim_everything_is_streamlink(qapp):
+    # YouTube and Chaturbate launch the player directly by default; the same
+    # window shows its output.
+    window = StreamlinkConsoleWindow("Somebody", FakeReader())
+
+    assert window.windowTitle() == "Player output — Somebody"
 
 
 def test_auto_close_closes_the_console_after_a_clean_exit(qapp):
@@ -160,7 +169,11 @@ def test_auto_close_leaves_a_failed_launch_on_screen(qapp):
     window._poll_reader()
 
     assert window.isVisible()
-    assert "No playable streams" in window._text.toPlainText()
+    text = window._text.toPlainText()
+    assert "No playable streams" in text
+    # ...and a line in plain words says that it failed, and with what code
+    assert "Playback stopped with an error (exit code 1)" in text
+    assert text.index("No playable streams") < text.index("Playback stopped")
     window.close()
 
 
