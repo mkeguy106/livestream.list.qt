@@ -200,9 +200,10 @@ def test_stream_url_youtube_with_video_id():
 
 
 def test_stream_url_youtube_uc():
-    ch = Channel(channel_id="UC1234567890", platform=StreamPlatform.YOUTUBE)
+    # A real channel id is "UC" plus 22 characters; a shorter "UC..." is a handle.
+    ch = Channel(channel_id="UCX6OQ3DkcsbYNE6H8uQQuVA", platform=StreamPlatform.YOUTUBE)
     ls = Livestream(channel=ch)
-    assert ls.stream_url == "https://youtube.com/channel/UC1234567890/live"
+    assert ls.stream_url == "https://youtube.com/channel/UCX6OQ3DkcsbYNE6H8uQQuVA/live"
 
 
 def test_stream_url_youtube_handle():
