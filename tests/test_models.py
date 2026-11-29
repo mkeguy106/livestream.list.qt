@@ -302,3 +302,11 @@ def test_set_offline(twitch_livestream):
     assert twitch_livestream.live is False
     assert twitch_livestream.viewers == 0
     assert twitch_livestream.start_time is None
+
+
+def test_every_platform_has_a_properly_written_label():
+    from livestream_list.core.models import StreamPlatform
+
+    assert StreamPlatform.YOUTUBE.label == "YouTube"
+    assert StreamPlatform.TWITCH.label == "Twitch"
+    assert {p.label for p in StreamPlatform} == {"Twitch", "YouTube", "Kick", "Chaturbate"}

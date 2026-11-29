@@ -26,6 +26,23 @@ class StreamPlatform(str, Enum):
     KICK = "kick"
     CHATURBATE = "chaturbate"
 
+    @property
+    def label(self) -> str:
+        """The platform's name as it is written for people ("YouTube", not "Youtube").
+
+        Use this wherever a platform is named in the interface. The enum value
+        is an identifier, and ``value.title()`` gets YouTube wrong.
+        """
+        return _PLATFORM_LABELS[self.value]
+
+
+_PLATFORM_LABELS = {
+    "twitch": "Twitch",
+    "youtube": "YouTube",
+    "kick": "Kick",
+    "chaturbate": "Chaturbate",
+}
+
 
 class StreamQuality(str, Enum):
     """Stream quality options."""
