@@ -22,6 +22,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, Q
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+from test_ux_main_support import install_boxes
 
 from livestream_list.core import urls
 from livestream_list.core.chat import ChatLauncher
@@ -71,11 +72,21 @@ def isolated(qapp, tmp_path, monkeypatch):
     for name in ("_open_url_in_browser", "open_chat", "open_channel", "open_chat_app_mode"):
         monkeypatch.setattr(ChatLauncher, name, blocked)
     monkeypatch.setattr(MainWindow, "_check_chaturbate_room_status", staticmethod(lambda _id: ""))
+
+    # A message box nobody answers would block the test run for good.
+    def unexpected_box(box):
+        raise AssertionError(f"unexpected message box: {box.text()!r}")
+
+    monkeypatch.setattr(QMessageBox, "exec", unexpected_box)
     yield
     for widget in QApplication.topLevelWidgets():
         widget.hide()
         widget.deleteLater()
     pump(0)
+    # Outside a running event loop a deferred delete waits until it is asked
+    # for. Without this every window of every test stayed alive, and each
+    # application-wide restyle got slower as they piled up.
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.setStyleSheet("")
     ThemeManager._settings = None
     ThemeManager._custom_theme_colors = None
@@ -109,6 +120,10 @@ class FakeStreamlink:
         self.playing: set[str] = set()
         self.stopped: list[str] = []
         self.launched: list[str] = []
+        self.last_error = ""
+
+    def preflight(self, livestream):
+        return None  # every program the launch needs is there
 
     def get_playing_streams(self):
         return list(self.playing)
@@ -286,7 +301,8 @@ def test_window_is_themed_at_startup():
     window = MainWindow(app)
 
     assert get_theme().toolbar_bg in window.styleSheet()
-    assert get_theme().status_error in window.delete_selected_btn.styleSheet()
+    assert get_theme().text_secondary in window.all_offline_label.styleSheet()
+    assert get_theme().accent in window.auto_play_btn.styleSheet()
 
 
 def test_theme_applied_behind_the_windows_back_still_reaches_the_stream_list():
@@ -341,7 +357,7 @@ def test_deleting_a_live_youtube_channel_moves_it_to_the_trash(monkeypatch):
     monitor._livestreams[stream.stream_key] = stream
     app = FakeApp(settings, monitor)
     window = show(app)
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    install_boxes(monkeypatch).answers = ["Move to Trash"]
 
     window._toggle_selection_mode()
     window._stream_model.toggle_selection(window._stream_model.index(0))

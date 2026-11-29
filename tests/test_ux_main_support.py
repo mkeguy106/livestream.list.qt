@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QObject, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Signal
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from livestream_list.core import urls
@@ -139,11 +139,22 @@ def isolated(qapp, tmp_path, monkeypatch):
     for name in ("_open_url_in_browser", "open_chat", "open_channel", "open_chat_app_mode"):
         monkeypatch.setattr(ChatLauncher, name, blocked)
     monkeypatch.setattr(MainWindow, "_check_chaturbate_room_status", staticmethod(lambda _id: ""))
+
+    # A message box nobody answers would block the test run for good. Tests
+    # that expect one take the ``boxes`` fixture, which replaces this.
+    def unexpected_box(box):
+        raise AssertionError(f"unexpected message box: {box.text()!r}")
+
+    monkeypatch.setattr(QMessageBox, "exec", unexpected_box)
     yield
     for widget in QApplication.topLevelWidgets():
         widget.hide()
         widget.deleteLater()
     pump(0)
+    # Outside a running event loop a deferred delete waits until it is asked
+    # for. Without this every window of every test stayed alive, and each
+    # application-wide restyle got slower as they piled up.
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.setStyleSheet("")
     ThemeManager._settings = None
     ThemeManager._custom_theme_colors = None
