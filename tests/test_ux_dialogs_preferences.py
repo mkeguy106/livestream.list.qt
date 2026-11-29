@@ -683,3 +683,19 @@ def test_changing_a_chat_setting_without_a_chat_window_is_fine(
     prefs.chat_tab.chat_spacing_spin.setValue(prefs.chat_tab.chat_spacing_spin.value() + 1)
 
     assert "save_settings" in app.calls
+
+
+def test_the_notification_transport_choice_is_hidden_where_there_is_none(
+    app: FakeApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Windows both remaining choices mean native toasts; notify-send does not exist."""
+    from livestream_list.core import platform
+
+    linux = PreferencesDialog(None, app).general_tab  # type: ignore[arg-type]
+    assert linux._notif_layout.isRowVisible(linux.notif_backend_combo)
+    assert linux.notif_backend_combo.findData("notify-send") >= 0
+
+    monkeypatch.setattr(platform, "IS_WINDOWS", True)
+    windows = PreferencesDialog(None, app).general_tab  # type: ignore[arg-type]
+    assert not windows._notif_layout.isRowVisible(windows.notif_backend_combo)
+    assert windows.notif_backend_combo.findData("notify-send") == -1

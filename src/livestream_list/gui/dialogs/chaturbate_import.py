@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from ...core.models import Channel, StreamPlatform
 from ..safe_text import set_plain_text
-from .import_follows import import_summary
+from .import_follows import grow_to_fit, import_summary
 from .themed import set_tone
 
 if TYPE_CHECKING:
@@ -180,7 +180,7 @@ class ChaturbateImportDialog(QDialog):
         # Ready page (0)
         ready_page = QWidget()
         ready_layout = QVBoxLayout(ready_page)
-        ready_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ready_layout.addStretch(1)
 
         ready_label = QLabel(
             "Import your followed Chaturbate channels.\n"
@@ -194,12 +194,13 @@ class ChaturbateImportDialog(QDialog):
         import_btn.clicked.connect(self._start_import)
         ready_layout.addWidget(import_btn, 0, Qt.AlignmentFlag.AlignCenter)
 
+        ready_layout.addStretch(1)
         self.stack.addWidget(ready_page)
 
         # Importing page (1)
         importing_page = QWidget()
         importing_layout = QVBoxLayout(importing_page)
-        importing_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        importing_layout.addStretch(1)
 
         self.import_label = QLabel("Fetching followed channels...")
         self.import_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -211,18 +212,20 @@ class ChaturbateImportDialog(QDialog):
         self.import_progress.setRange(0, 0)  # Indeterminate
         importing_layout.addWidget(self.import_progress, 0, Qt.AlignmentFlag.AlignCenter)
 
+        importing_layout.addStretch(1)
         self.stack.addWidget(importing_page)
 
         # Done page (2)
         done_page = QWidget()
         done_layout = QVBoxLayout(done_page)
-        done_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        done_layout.addStretch(1)
 
         self.done_label = QLabel("")
         self.done_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.done_label.setWordWrap(True)
         done_layout.addWidget(self.done_label)
 
+        done_layout.addStretch(1)
         self.stack.addWidget(done_page)
 
         # Close button
@@ -350,6 +353,7 @@ class ChaturbateImportDialog(QDialog):
         set_tone(self.done_label, "error" if failed else None)
         self.stack.setCurrentIndex(2)
         self.close_btn.setEnabled(True)
+        grow_to_fit(self)
 
     def _on_import_complete(self, result: object) -> None:
         """Handle import completion on the main thread."""

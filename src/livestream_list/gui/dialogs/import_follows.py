@@ -72,6 +72,25 @@ def login_failure_message(site: str, *, timed_out: bool, error: str = "") -> str
     )
 
 
+def grow_to_fit(dialog: QDialog) -> None:
+    """Make a dialog tall enough for a message that wraps over several lines.
+
+    A top-level window does not grow by itself when a wrapped label needs
+    more lines, so a long result was cut off at the top and bottom.
+    """
+    layout = dialog.layout()
+    if layout is None:
+        return
+    width = dialog.width()
+    needed = (
+        layout.totalHeightForWidth(width)
+        if layout.hasHeightForWidth()
+        else layout.totalSizeHint().height()
+    )
+    if needed > dialog.height():
+        dialog.resize(width, needed)
+
+
 class ImportFollowsDialog(QDialog):
     """Log in to Twitch; importing the followed channels is an optional second step.
 
@@ -114,7 +133,7 @@ class ImportFollowsDialog(QDialog):
         # Login page
         login_page = QWidget()
         login_layout = QVBoxLayout(login_page)
-        login_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        login_layout.addStretch(1)
 
         login_label = QLabel(
             "Log in to send chat messages, receive whispers and import the channels you follow."
@@ -135,12 +154,13 @@ class ImportFollowsDialog(QDialog):
         set_tone(self.login_error_label, "error")
         login_layout.addWidget(self.login_error_label)
 
+        login_layout.addStretch(1)
         self.stack.addWidget(login_page)
 
         # Waiting page
         waiting_page = QWidget()
         waiting_layout = QVBoxLayout(waiting_page)
-        waiting_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        waiting_layout.addStretch(1)
 
         waiting_label = QLabel(
             "Waiting for authorization...\nFinish logging in in your browser, then come back here."
@@ -148,12 +168,13 @@ class ImportFollowsDialog(QDialog):
         waiting_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         waiting_layout.addWidget(waiting_label)
 
+        waiting_layout.addStretch(1)
         self.stack.addWidget(waiting_page)
 
         # Ready page: logged in. Importing is offered, not assumed.
         ready_page = QWidget()
         ready_layout = QVBoxLayout(ready_page)
-        ready_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ready_layout.addStretch(1)
 
         self.ready_label = QLabel()
         self.ready_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -173,12 +194,13 @@ class ImportFollowsDialog(QDialog):
         self.import_btn.clicked.connect(self._start_import_follows)
         ready_layout.addWidget(self.import_btn, 0, Qt.AlignmentFlag.AlignCenter)
 
+        ready_layout.addStretch(1)
         self.stack.addWidget(ready_page)
 
         # Importing page
         importing_page = QWidget()
         importing_layout = QVBoxLayout(importing_page)
-        importing_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        importing_layout.addStretch(1)
 
         self.import_label = QLabel("Fetching followed channels...")
         self.import_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -194,6 +216,7 @@ class ImportFollowsDialog(QDialog):
         set_tone(self.import_detail, "hint")
         importing_layout.addWidget(self.import_detail)
 
+        importing_layout.addStretch(1)
         self.stack.addWidget(importing_page)
 
         # Close button
@@ -220,6 +243,7 @@ class ImportFollowsDialog(QDialog):
         set_plain_text(self.ready_label, f"Logged in as {login}." if login else "Logged in.")
         self.stack.setCurrentIndex(_PAGE_READY)
         self.close_btn.setDefault(True)
+        grow_to_fit(self)
 
     def _start_login(self) -> None:
         """Start the OAuth login flow."""
@@ -267,6 +291,7 @@ class ImportFollowsDialog(QDialog):
             self.login_error_label,
             login_failure_message(self.platform.label, timed_out=timed_out, error=error),
         )
+        grow_to_fit(self)
 
     def _start_import_follows(self) -> None:
         """Start importing followed channels."""
@@ -344,13 +369,13 @@ class ImportFollowsDialog(QDialog):
         self.app.save_channels()
         self._added_count = added  # Read by the caller after exec()
         set_plain_text(self.import_detail, "")
-        self._finish_import(import_summary(added, len(channels)))
+        self._finish_import(import_summary(added, len(channels)), imported=True)
 
-    def _finish_import(self, message: str, failed: bool = False) -> None:
+    def _finish_import(self, message: str, failed: bool = False, imported: bool = False) -> None:
         self.stack.setCurrentIndex(_PAGE_IMPORTING)
         set_plain_text(self.import_label, message)
         set_tone(self.import_label, "error" if failed else None)
-        if failed:
-            # No progress to show for something that never started.
-            self.import_progress.hide()
+        # No progress to show when nothing was imported.
+        self.import_progress.setVisible(imported)
         self.close_btn.setEnabled(True)
+        grow_to_fit(self)

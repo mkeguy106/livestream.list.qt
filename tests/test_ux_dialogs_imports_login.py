@@ -443,3 +443,41 @@ def test_chaturbate_empty_result_does_not_claim_there_are_no_follows(app: Any) -
 
     assert dialog.done_label.text().startswith("Chaturbate returned no followed rooms.")
     assert "still logged in" in dialog.done_label.text()
+
+
+# Long results must be readable (the dialogs are small and the text wraps)
+
+
+def _fits(dialog: Any) -> bool:
+    QApplication.processEvents()
+    return dialog.height() >= dialog.layout().totalHeightForWidth(dialog.width())
+
+
+def test_a_long_result_makes_the_dialog_grow_instead_of_clipping(app: Any) -> None:
+    twitch = ImportFollowsDialog(None, app, StreamPlatform.TWITCH)
+    twitch.show()
+    twitch._on_import_result(PermissionError("Twitch authorization required"))
+    assert _fits(twitch)
+
+    youtube = YouTubeImportDialog(None, app)
+    youtube.show()
+    youtube._on_import_complete(ValueError("YouTube API returned 500: " + "x" * 400))
+    assert _fits(youtube)
+
+    chaturbate = ChaturbateImportDialog(None, app)
+    chaturbate.show()
+    chaturbate._on_api_data(None)
+    assert _fits(chaturbate)
+
+
+def test_the_progress_bar_is_only_shown_for_an_import_that_happened(app: Any) -> None:
+    nothing = ImportFollowsDialog(None, app, StreamPlatform.TWITCH)
+    nothing.show()
+    nothing._on_import_result([])
+    assert nothing.import_progress.isHidden()
+
+    imported = ImportFollowsDialog(None, app, StreamPlatform.TWITCH)
+    imported.show()
+    imported._on_import_result([_twitch("somebody")])
+    assert not imported.import_progress.isHidden()
+    assert imported.import_progress.value() == imported.import_progress.maximum() == 1

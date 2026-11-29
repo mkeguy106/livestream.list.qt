@@ -518,3 +518,27 @@ def test_export_says_what_is_left_out_of_the_settings(app: FakeApp) -> None:
     assert dialog.include_settings_cb.text() == (
         "Include settings (login tokens and cookies are never exported)"
     )
+
+
+def test_the_unsaved_changes_question_names_its_actions(
+    editor: ThemeEditorWidget, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real question box: Save / Discard / Cancel, and closing it means Cancel."""
+    from PySide6.QtWidgets import QMessageBox
+
+    _open_theme(editor, _custom_theme(name="Mine"))
+    _edit(editor, "accent", "#ff8800")
+    seen: list[Any] = []
+
+    def fake_exec(box: QMessageBox) -> int:
+        seen.append((box.text(), [button.text() for button in box.buttons()]))
+        return 0  # dismissed without choosing a button
+
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+
+    assert editor.resolve_unsaved_changes() is False
+
+    [(text, buttons)] = seen
+    assert text == 'The theme "Mine" has changes that are not saved.'
+    assert sorted(buttons) == ["Cancel", "Discard", "Save"]
+    assert editor.has_unsaved_changes()  # nothing was saved or thrown away
