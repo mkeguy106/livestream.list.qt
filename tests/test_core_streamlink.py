@@ -482,6 +482,16 @@ def test_a_chatty_stream_does_not_block_or_grow_without_bound(
 
 
 def test_open_in_browser_uses_the_shared_opener(monkeypatch: pytest.MonkeyPatch) -> None:
+    import webbrowser
+
+    from livestream_list.core import urls
+
+    def no_real_browser(*args: Any, **kwargs: Any) -> bool:
+        raise AssertionError("a test tried to open a real browser")
+
+    # Belt and braces: whatever the code under test does, no tab opens.
+    monkeypatch.setattr(webbrowser, "open", no_real_browser)
+    monkeypatch.setattr(urls, "_open", no_real_browser)
     opened: list[str] = []
     monkeypatch.setattr(sl, "open_url", lambda url: opened.append(url) or True)
 

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import threading
+import webbrowser
 from typing import Any
 
 import pytest
 
 from livestream_list.core import chat as chat_module
+from livestream_list.core import urls as urls_module
 from livestream_list.core.chat import ChatLauncher
 from livestream_list.core.models import StreamPlatform
 from livestream_list.core.settings import ChatSettings
@@ -32,6 +34,14 @@ class Recorder:
 def rec(monkeypatch: pytest.MonkeyPatch) -> Recorder:
     """Nothing here may start a real browser or process."""
     recorder = Recorder()
+
+    def no_real_browser(*args: Any, **kwargs: Any) -> bool:
+        raise AssertionError("a test tried to open a real browser")
+
+    # Belt and braces: whatever the code under test does, no tab opens.
+    monkeypatch.setattr(webbrowser, "open", no_real_browser)
+    monkeypatch.setattr(webbrowser, "open_new", no_real_browser)
+    monkeypatch.setattr(urls_module, "_open", no_real_browser)
     monkeypatch.setattr(chat_module, "open_url", recorder.open_url)
     monkeypatch.setattr(chat_module.subprocess, "Popen", recorder.popen)
     monkeypatch.setattr(chat_module, "IS_FLATPAK", False)

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable
 from typing import Any
 
@@ -16,6 +18,8 @@ from livestream_list.core.models import Channel, Livestream, StreamPlatform
 from livestream_list.core.settings import NotificationSettings
 from livestream_list.notifications import notifier as notifier_module
 from livestream_list.notifications.notifier import Notifier
+
+REAL_SPAWN = asyncio.create_subprocess_exec
 
 
 class FakeDesktopNotifier:
@@ -102,6 +106,22 @@ def rig(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Rig]:
             ),
         )
         monkeypatch.setattr(notifier_module.asyncio, "create_subprocess_exec", send.spawn)
+
+        def no_real_process(cmd: Any, **kwargs: Any) -> None:
+            raise AssertionError(f"a test tried to run {cmd!r}")
+
+        # Belt and braces: the notifier module cannot start any process
+        # directly (a real notify-send or sound player), whatever it tries.
+        monkeypatch.setattr(
+            notifier_module,
+            "subprocess",
+            types.SimpleNamespace(
+                Popen=no_real_process,
+                run=no_real_process,
+                DEVNULL=subprocess.DEVNULL,
+                PIPE=subprocess.PIPE,
+            ),
+        )
         notifier = Notifier(NotificationSettings(**settings), on_open_stream=on_open_stream)
         notifier._notifier = fake_dbus if dbus else None
         built = Rig(notifier, send, fake_dbus)
@@ -369,13 +389,13 @@ def test_notify_send_exit_status_is_what_counts(
 ) -> None:
     """Run a real process in place of notify-send, to cover the subprocess plumbing."""
     r = rig(dbus=False)
-    monkeypatch.undo()  # real asyncio.create_subprocess_exec again
+    # The real spawner again, but only ever handed this harmless command.
+    monkeypatch.setattr(notifier_module.asyncio, "create_subprocess_exec", REAL_SPAWN)
     for code, expected in ((0, True), (1, False)):
-        r.notifier._notify_send_command = (  # type: ignore[method-assign]
-            lambda title, body, code=code: [sys.executable, "-c", f"import sys; sys.exit({code})"]
+        monkeypatch.setattr(
+            r.notifier,
+            "_notify_send_command",
+            lambda title, body, code=code: [sys.executable, "-c", f"import sys; sys.exit({code})"],
         )
-        r.notifier._notifier = None
-        r.notifier._transports = lambda: ["notify-send"]  # type: ignore[method-assign]
-        r.notifier._play_sound = lambda path=None: None  # type: ignore[method-assign]
         r.notifier.send_notification_sync(_stream(), is_test=True)
         assert r.wait() is expected
