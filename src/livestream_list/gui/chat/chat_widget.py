@@ -1191,7 +1191,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
         self._settings_button = QPushButton("\u2699")
         self._settings_button.setObjectName("chat_settings_btn")
         self._settings_button.setFixedSize(28, 28)
-        self._settings_button.setToolTip("Chat settings")
+        self._settings_button.setToolTip("Chat options")
         self._settings_button.clicked.connect(self._show_settings_menu)
         input_layout.addWidget(self._settings_button)
 

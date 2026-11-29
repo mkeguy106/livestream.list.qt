@@ -381,16 +381,32 @@ _ISOLATE_CHAT_JS = """
 
 # Injected at DocumentCreation: covers the room page until the chat panel has
 # been isolated, so the full page (video, ads) never flashes up.
+#
+# At DocumentCreation the document has no root element yet (QtWebEngine 6.11:
+# document.documentElement is null), so the cover is added as soon as one
+# appears. Appending to it straight away threw, and the cover never showed.
 _COVER_JS = (
+    "(function(){"
     "var h=location.hostname;"
-    "if(h==='chaturbate.com'||h.endsWith('.chaturbate.com')){"
+    "if(!(h==='chaturbate.com'||h.endsWith('.chaturbate.com')))return;"
+    "function add(){"
+    "var root=document.documentElement;"
+    "if(!root)return false;"
     "var c=document.createElement('div');c.id='llqt-cover';"
     "c.style.cssText='position:fixed;top:0;left:0;width:100vw;height:100vh;"
     "background:#1a1a2e;z-index:2147483647;display:flex;align-items:center;"
     "justify-content:center;color:#888;font-size:13px;font-family:sans-serif';"
     "c.textContent='Loading chat...';"
-    "document.documentElement.appendChild(c);"
+    "root.appendChild(c);"
+    # A page that navigates by itself gets a cover too, but not the widget's
+    # 30s safety timer, so the cover carries its own.
+    "setTimeout(function(){c.remove();},30000);"
+    "return true;"
     "}"
+    "if(add())return;"
+    "var mo=new MutationObserver(function(){if(add())mo.disconnect();});"
+    "mo.observe(document,{childList:true});"
+    "})();"
 )
 
 # The isolation script removes the cover when it succeeds. Every other way out

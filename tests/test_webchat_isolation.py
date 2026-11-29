@@ -272,3 +272,15 @@ def test_cleanup_stops_everything(chat: ChaturbateWebChatWidget) -> None:
     assert not chat._isolation_timeout.isActive()
     assert not chat._isolation_timer.isActive()
     assert _notice(chat) is None
+
+
+def test_cover_script_waits_for_the_root_element() -> None:
+    # The script runs at DocumentCreation, when document.documentElement is
+    # still null: appending to it there threw and the cover never appeared.
+    # That it now shows, and goes away on every way out, was checked against
+    # QtWebEngine with a local stand-in page; this keeps the wait from being
+    # dropped again.
+    script = chaturbate_web_chat._COVER_JS
+    assert "document.documentElement.appendChild" not in script
+    assert "if(!root)return false;" in script
+    assert "MutationObserver" in script
