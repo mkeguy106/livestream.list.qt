@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
+import re
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
@@ -15,7 +18,7 @@ from PySide6.QtCore import QObject
 from ...core.models import StreamPlatform
 from ..emotes.image import ImageSet, ImageSpec
 from ..models import ChatBadge, ChatEmote, ChatMessage, ChatRoomState, ChatUser, ModerationEvent
-from .base import BaseChatConnection
+from .base import WS_CLOSE_TIMEOUT, BaseChatConnection
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +30,68 @@ IRC_CAPS = [
     "twitch.tv/tags",
     "twitch.tv/commands",
 ]
+
+# Longest to wait after JOIN for the server to finish describing the session
+INITIAL_STATE_TIMEOUT = 5.0  # seconds
+RECENT_MESSAGES_LIMIT = 50
+# Ids of recently seen messages, so history fetched on a reconnect (or a message
+# that arrives both in the history and live, just after JOIN) is not shown twice.
+SEEN_MESSAGE_IDS_LIMIT = 1000
+
+# IRCv3 tag-value escapes. Decoded in a single pass: chained str.replace() calls
+# mis-read an escaped backslash followed by s, n, r or ":" (an escaped backslash
+# then "s" is a backslash and an "s", not a space).
+_TAG_ESCAPES = {":": ";", "s": " ", "\\": "\\", "r": "\r", "n": "\n"}
+_TAG_ESCAPE_RE = re.compile(r"\\(.?)", re.DOTALL)
+
+# An IRC frame is one line. Anything after a line break in an outgoing message
+# would reach Twitch as a separate raw command sent under the user's login.
+_LINE_BREAKS_RE = re.compile("[\r\n\u2028\u2029]+")
+# The reply id is written into the tag section of the frame, where a space or
+# ";" would end the tag, so only pass on ids shaped like Twitch's (UUIDs).
+_REPLY_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+# NOTICE msg-ids that mean "what you just sent did not go out". Mode changes
+# (slow_on, subs_off, ...) are also NOTICEs, but ROOMSTATE already covers them.
+_REJECTION_NOTICE_PREFIX = "msg_"
+_REJECTION_NOTICE_IDS = frozenset({"unrecognized_cmd", "no_permission", "unavailable_command"})
+
+NOT_CONNECTED_ERROR = "Cannot send: chat is not connected."
+NOT_LOGGED_IN_ERROR = "Cannot send: not logged in to Twitch."
+MISSING_SCOPE_ERROR = (
+    "Cannot send: missing chat:edit scope. Please re-login to Twitch via Preferences."
+)
+LOGIN_EXPIRED_ERROR = (
+    "Cannot send: your Twitch login is no longer valid. Please re-login to Twitch via Preferences."
+)
+LOGIN_UNVERIFIED_ERROR = "Cannot send: Twitch login could not be verified. Reconnecting to retry."
+
+
+class TokenCheckUnavailableError(Exception):
+    """The token could not be checked (network error or Twitch outage).
+
+    This says nothing about whether the token is valid, so it must not be
+    treated like a rejection.
+    """
+
+
+def unescape_irc_tag_value(value: str) -> str:
+    """Decode the escapes of an IRCv3 tag value in one pass."""
+    if "\\" not in value:
+        return value
+    return _TAG_ESCAPE_RE.sub(lambda m: _TAG_ESCAPES.get(m.group(1), m.group(1)), value)
+
+
+def sanitize_irc_text(text: str) -> str:
+    """Collapse line breaks in outgoing text so it stays a single IRC line."""
+    return _LINE_BREAKS_RE.sub(" ", text).strip()
+
+
+def _tag_int(tags: dict[str, str], key: str, default: int) -> int:
+    try:
+        return int(tags[key])
+    except (KeyError, ValueError):
+        return default
 
 
 def parse_irc_tags(tag_string: str) -> dict[str, str]:
@@ -45,15 +110,7 @@ def parse_irc_tags(tag_string: str) -> dict[str, str]:
     for pair in tag_string.split(";"):
         if "=" in pair:
             key, value = pair.split("=", 1)
-            # Unescape IRC tag values
-            value = (
-                value.replace("\\:", ";")
-                .replace("\\s", " ")
-                .replace("\\\\", "\\")
-                .replace("\\r", "\r")
-                .replace("\\n", "\n")
-            )
-            tags[key] = value
+            tags[key] = unescape_irc_tag_value(value)
         else:
             tags[pair] = ""
 
@@ -193,6 +250,13 @@ class TwitchChatConnection(BaseChatConnection):
         self._session: aiohttp.ClientSession | None = None
         self._auth_failed = False
         self._can_send = False  # Set True only if token has chat:edit scope
+        # Shown to the user when they try to send while _can_send is False
+        self._cannot_send_reason = MISSING_SCOPE_ERROR if oauth_token else NOT_LOGGED_IN_ERROR
+        self._validated_login = ""  # Login the token last validated as
+        # True while reading anonymously only because the token could not be checked
+        self._login_unverified = False
+        self._room_state = ChatRoomState()
+        self._seen_message_ids: OrderedDict[str, None] = OrderedDict()
         self._user_badges: list[ChatBadge] = []  # Our badges from USERSTATE
         self._user_color: str | None = None  # Our color from USERSTATE/GLOBALUSERSTATE
 
@@ -211,7 +275,7 @@ class TwitchChatConnection(BaseChatConnection):
                 await self._cleanup()
                 self._auth_failed = False
                 self._should_stop = False
-                self._oauth_token = ""  # Disable sending
+                self._drop_token()  # Disable sending
                 await self._connect_with_auth(channel, channel_id)
 
                 # If anonymous also failed, stop reconnecting entirely
@@ -225,10 +289,20 @@ class TwitchChatConnection(BaseChatConnection):
             await self._cleanup()
             self._set_disconnected()
 
+    def _drop_token(self) -> None:
+        """Forget a token Twitch rejected: this connection is read-only from now on."""
+        self._oauth_token = ""
+        self._can_send = False
+        self._cannot_send_reason = LOGIN_EXPIRED_ERROR
+        self._login_unverified = False
+
     async def _validate_token(self) -> str | None:
-        """Validate OAuth token and return the login name, or None on failure.
+        """Validate OAuth token and return the login name, or None if Twitch rejected it.
 
         Also sets self._can_send based on whether chat:edit scope is present.
+
+        Raises:
+            TokenCheckUnavailableError: the check itself failed, so the token may be fine.
         """
         if not self._oauth_token:
             return None
@@ -237,23 +311,58 @@ class TwitchChatConnection(BaseChatConnection):
                 async with session.get(
                     "https://id.twitch.tv/oauth2/validate",
                     headers={"Authorization": f"OAuth {self._oauth_token}"},
+                    timeout=aiohttp.ClientTimeout(total=10),
                 ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        login: str = data.get("login", "")
-                        scopes: list[str] = data.get("scopes", [])
-                        if login:
-                            self._can_send = "chat:edit" in scopes
-                            self._validated_login = login
-                            logger.info(
-                                f"Twitch token validated: {login} "
-                                f"(scopes: {scopes}, can_send: {self._can_send})"
-                            )
-                            return login
-                    logger.warning(f"Twitch token validation failed (status={resp.status})")
+                    status = resp.status
+                    data = await resp.json() if status == 200 else {}
         except Exception as e:
-            logger.warning(f"Twitch token validation error: {e}")
-        return None
+            raise TokenCheckUnavailableError(str(e) or type(e).__name__) from e
+
+        if status == 401:
+            logger.warning("Twitch token validation failed (status=401)")
+            return None
+        login: str = data.get("login", "") if isinstance(data, dict) else ""
+        if status != 200 or not login:
+            raise TokenCheckUnavailableError(f"status={status}")
+
+        scopes: list[str] = data.get("scopes", [])
+        self._can_send = "chat:edit" in scopes
+        self._cannot_send_reason = MISSING_SCOPE_ERROR
+        self._validated_login = login
+        logger.info(
+            f"Twitch token validated: {login} (scopes: {scopes}, can_send: {self._can_send})"
+        )
+        return login
+
+    async def _resolve_login(self) -> str:
+        """Return the login to authenticate as, or "" to connect anonymously."""
+        self._login_unverified = False
+        if not self._oauth_token:
+            return ""
+        try:
+            login = await self._validate_token()
+        except TokenCheckUnavailableError as e:
+            if self._validated_login:
+                # Checked on an earlier connect. Twitch's IRC login is the judge of
+                # whether the token still works: a rejection there falls back to
+                # anonymous in connect_to_channel().
+                logger.warning(
+                    f"Twitch token validation unavailable ({e}); "
+                    f"continuing as {self._validated_login}"
+                )
+                return self._validated_login
+            # Never validated, so the login name and scopes are unknown. Read
+            # anonymously for now but keep the token: dropping it here would leave
+            # the tab read-only for good because of one failed HTTP request.
+            logger.warning(f"Twitch token validation unavailable ({e}); reading anonymously")
+            self._can_send = False
+            self._cannot_send_reason = LOGIN_UNVERIFIED_ERROR
+            self._login_unverified = True
+            return ""
+        if not login:
+            self._drop_token()
+            return ""
+        return login
 
     async def _connect_with_auth(self, channel: str, channel_id: str) -> None:
         """Establish IRC connection with current auth state."""
@@ -265,15 +374,10 @@ class TwitchChatConnection(BaseChatConnection):
             await self._ws.send_str(f"CAP REQ :{cap}")
 
         # Authenticate: validate token to get username, fall back to anonymous
-        if self._oauth_token:
-            login = await self._validate_token()
-            if login:
-                await self._ws.send_str(f"PASS oauth:{self._oauth_token}")
-                self._nick = login
-            else:
-                # Token invalid - connect anonymously
-                self._oauth_token = ""
-                self._nick = f"justinfan{int(time.time()) % 100000}"
+        login = await self._resolve_login()
+        if login:
+            await self._ws.send_str(f"PASS oauth:{self._oauth_token}")
+            self._nick = login
         else:
             self._nick = f"justinfan{int(time.time()) % 100000}"
 
@@ -286,7 +390,7 @@ class TwitchChatConnection(BaseChatConnection):
         # Process initial server messages (GLOBALUSERSTATE, USERSTATE, ROOMSTATE,
         # NAMES, etc.) before marking connected so that _user_badges is populated
         # for the first local-echo message the user sends.
-        await self._drain_initial_state()
+        await self._drain_initial_state(authenticated=bool(login))
 
         self._set_connected(channel_id)
         self._reset_backoff()  # Reset backoff on successful connection
@@ -308,14 +412,26 @@ class TwitchChatConnection(BaseChatConnection):
                         return
                     data = await resp.json()
 
-            raw_messages = data.get("messages", [])
-            if not raw_messages:
+            raw_messages = data.get("messages", []) if isinstance(data, dict) else []
+            if not isinstance(raw_messages, list) or not raw_messages:
                 return
 
-            for raw in raw_messages:
+            # These lines come from a third-party service, not from Twitch, so
+            # they get less trust than the live socket: only chat messages for
+            # this channel, and none of the tags that drive the paid Hype Chat
+            # banner, which the service could otherwise raise for free.
+            for raw in raw_messages[-RECENT_MESSAGES_LIMIT:]:
+                if not isinstance(raw, str):
+                    continue
                 parsed = parse_irc_message(raw)
-                if parsed["command"] == "PRIVMSG":
-                    self._handle_privmsg(parsed)
+                if parsed["command"] != "PRIVMSG" or parsed["params"][:1] != [f"#{channel}"]:
+                    continue
+                parsed["tags"] = {
+                    key: value
+                    for key, value in parsed["tags"].items()
+                    if not key.startswith("pinned-chat-")
+                }
+                self._handle_privmsg(parsed)
 
             if self._message_batch:
                 logger.info(f"Loaded {len(self._message_batch)} recent messages for #{channel}")
@@ -332,16 +448,24 @@ class TwitchChatConnection(BaseChatConnection):
     async def send_message(self, text: str, reply_to_msg_id: str = "") -> bool:
         """Send a message to the connected channel."""
         if not self._ws or self._ws.closed or not self._channel_id:
+            self._emit_error(NOT_CONNECTED_ERROR)
             return False
 
         if not self._can_send:
-            self._emit_error(
-                "Cannot send: missing chat:edit scope. Please re-login to Twitch via Preferences."
-            )
+            self._emit_error(self._cannot_send_reason)
+            if self._login_unverified:
+                # Drop the anonymous session so the worker reconnects and the
+                # token gets checked again.
+                await self._ws.close()
+            return False
+
+        text = sanitize_irc_text(text)
+        if not text:
+            self._emit_error("Cannot send an empty message.")
             return False
 
         try:
-            if reply_to_msg_id:
+            if reply_to_msg_id and _REPLY_ID_RE.fullmatch(reply_to_msg_id):
                 await self._ws.send_str(
                     f"@reply-parent-msg-id={reply_to_msg_id} PRIVMSG #{self._channel_id} :{text}"
                 )
@@ -352,16 +476,21 @@ class TwitchChatConnection(BaseChatConnection):
             self._emit_error(f"Failed to send message: {e}")
             return False
 
-    async def _drain_initial_state(self) -> None:
-        """Read WebSocket messages until USERSTATE is received (or timeout).
+    async def _drain_initial_state(self, authenticated: bool = True) -> None:
+        """Read WebSocket messages until the join has settled (or timeout).
 
         After JOIN, the server sends GLOBALUSERSTATE, NAMES, ROOMSTATE, and
         USERSTATE.  We need USERSTATE to populate ``_user_badges`` so that the
         first local-echo message the user sends includes all badges (VIP, sub,
         bits, etc.).
+
+        An anonymous session is never sent USERSTATE, so waiting for it cost a
+        fixed 5 seconds on every connect. There the join is settled once
+        ROOMSTATE or the end of NAMES (366) has arrived.
         """
         assert self._ws is not None
-        deadline = time.monotonic() + 5.0
+        settled_by = ("USERSTATE",) if authenticated else ("ROOMSTATE", "366")
+        deadline = time.monotonic() + INITIAL_STATE_TIMEOUT
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -371,13 +500,13 @@ class TwitchChatConnection(BaseChatConnection):
             except asyncio.TimeoutError:
                 break
             if msg.type == aiohttp.WSMsgType.TEXT:
-                got_userstate = False
+                settled = False
                 for line in msg.data.split("\r\n"):
                     if line:
                         await self._handle_message(line)
-                        if "USERSTATE" in line and "GLOBALUSERSTATE" not in line:
-                            got_userstate = True
-                if got_userstate:
+                        if parse_irc_message(line)["command"] in settled_by:
+                            settled = True
+                if settled:
                     # Flush any messages batched during the drain
                     self._flush_batch()
                     return
@@ -390,8 +519,10 @@ class TwitchChatConnection(BaseChatConnection):
         """Main read loop for incoming IRC messages."""
         msg_count = 0
         assert self._ws is not None
-        async for msg in self._ws:
-            if self._should_stop:
+        frames = self._ws.__aiter__()
+        while True:
+            msg = await self._next_frame(frames, self._send_keepalive_ping)
+            if msg is None or self._should_stop:
                 break
 
             if msg.type == aiohttp.WSMsgType.TEXT:
@@ -411,6 +542,11 @@ class TwitchChatConnection(BaseChatConnection):
 
         # Flush remaining messages
         self._flush_batch()
+
+    async def _send_keepalive_ping(self) -> None:
+        """Ask Twitch for a PONG; any reply shows the socket is still alive."""
+        if self._ws and not self._ws.closed:
+            await self._ws.send_str("PING :keepalive")
 
     async def _handle_message(self, raw: str) -> None:
         """Handle a single IRC message."""
@@ -460,6 +596,13 @@ class TwitchChatConnection(BaseChatConnection):
                 logger.warning(f"Twitch IRC: auth failed: {text}")
                 self._auth_failed = True
                 self._should_stop = True  # Break out of _read_loop
+            else:
+                # Twitch answers a message it will not deliver (slow mode, duplicate,
+                # followers-only, banned, ...) with a NOTICE and nothing else. The
+                # local echo already shows the message as sent, so say otherwise.
+                msg_id = parsed["tags"].get("msg-id", "")
+                if msg_id.startswith(_REJECTION_NOTICE_PREFIX) or msg_id in _REJECTION_NOTICE_IDS:
+                    self._emit_error(text or f"Message not sent ({msg_id})")
         elif command == "ROOMSTATE":
             self._handle_roomstate(parsed)
         elif command == "USERNOTICE":
@@ -488,6 +631,9 @@ class TwitchChatConnection(BaseChatConnection):
 
         # Skip our own messages — we already create a local echo in ChatManager.send_message()
         if self._nick and username == self._nick:
+            return
+
+        if self._already_seen(tags.get("id", "")):
             return
 
         color = tags.get("color", None)
@@ -571,6 +717,17 @@ class TwitchChatConnection(BaseChatConnection):
 
         self._message_batch.append(message)
 
+    def _already_seen(self, message_id: str) -> bool:
+        """Record a message id, returning True if it was delivered before."""
+        if not message_id:
+            return False
+        if message_id in self._seen_message_ids:
+            return True
+        self._seen_message_ids[message_id] = None
+        if len(self._seen_message_ids) > SEEN_MESSAGE_IDS_LIMIT:
+            self._seen_message_ids.popitem(last=False)
+        return False
+
     def _handle_clearchat(self, parsed: dict[str, Any]) -> None:
         """Handle CLEARCHAT (ban/timeout or chat clear)."""
         tags = parsed["tags"]
@@ -607,14 +764,23 @@ class TwitchChatConnection(BaseChatConnection):
         room_id = tags.get("room-id", "")
         if room_id:
             self.broadcaster_id_resolved.emit(room_id)
-        state = ChatRoomState(
-            slow=int(tags.get("slow", "0")),
-            subs_only=tags.get("subs-only", "0") == "1",
-            emote_only=tags.get("emote-only", "0") == "1",
-            followers_only=int(tags.get("followers-only", "-1")),
-            r9k=tags.get("r9k", "0") == "1",
-        )
-        self._emit_room_state(state)
+        # Only the join carries every mode. A later ROOMSTATE has just the tag
+        # that changed, so overlay it on what is already known: building a fresh
+        # state from defaults switched every other mode off in the UI.
+        changes: dict[str, Any] = {}
+        if "slow" in tags:
+            changes["slow"] = _tag_int(tags, "slow", 0)
+        if "subs-only" in tags:
+            changes["subs_only"] = tags["subs-only"] == "1"
+        if "emote-only" in tags:
+            changes["emote_only"] = tags["emote-only"] == "1"
+        if "followers-only" in tags:
+            changes["followers_only"] = _tag_int(tags, "followers-only", -1)
+        if "r9k" in tags:
+            changes["r9k"] = tags["r9k"] == "1"
+        # replace() makes a new object each time: listeners keep the one they got
+        self._room_state = dataclasses.replace(self._room_state, **changes)
+        self._emit_room_state(self._room_state)
 
     def _handle_usernotice(self, parsed: dict[str, Any]) -> None:
         """Handle USERNOTICE (subs, resubs, gift subs, raids, announcements)."""
@@ -622,7 +788,8 @@ class TwitchChatConnection(BaseChatConnection):
         user_text = parsed.get("trailing", "")  # Optional custom message from user
 
         # System message (e.g., "UserX subscribed for 3 months!")
-        system_msg = tags.get("system-msg", "").replace("\\s", " ")
+        # parse_irc_tags() has already decoded the escapes
+        system_msg = tags.get("system-msg", "")
 
         # Parse user info (same as PRIVMSG)
         user_id = tags.get("user-id", "")
@@ -752,7 +919,10 @@ class TwitchChatConnection(BaseChatConnection):
     async def _cleanup(self) -> None:
         """Clean up WebSocket and session."""
         if self._ws and not self._ws.closed:
-            await self._ws.close()
+            try:
+                await asyncio.wait_for(self._ws.close(), timeout=WS_CLOSE_TIMEOUT)
+            except asyncio.TimeoutError:
+                pass  # aiohttp drops the transport when close() is cancelled
         self._ws = None
         if self._session and not self._session.closed:
             await self._session.close()
