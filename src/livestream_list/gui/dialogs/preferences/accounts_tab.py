@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import threading
+import urllib.parse
+import urllib.request
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QUrl, Signal
@@ -38,6 +41,44 @@ _LEGACY_CB_LOGIN_PLACEHOLDER = "(logged in)"
 # Persistent login window — never destroyed, only hidden.
 # Destroying QWebEngineView on Wayland corrupts the focus state (QTBUG-73321).
 _login_window: _YouTubeLoginWindow | None = None
+
+
+_TWITCH_REVOKE_URL = "https://id.twitch.tv/oauth2/revoke"
+
+
+def _revoke_twitch_token(client_id: str, token: str) -> None:
+    """Ask Twitch to invalidate an access token. Best effort.
+
+    Clearing the token locally only makes this app forget it; until it is
+    revoked it still works for anyone who has a copy. This blocks on the
+    network, so it is run on a worker thread, and it never raises: the
+    logout has already happened by the time it runs.
+    """
+    # The token goes in the body, never the URL, and is never logged.
+    body = urllib.parse.urlencode({"client_id": client_id, "token": token}).encode()
+    request = urllib.request.Request(_TWITCH_REVOKE_URL, data=body, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            logger.info("Twitch token revoked (HTTP %s)", response.status)
+    except Exception as e:
+        # Twitch answers 400 for a token that is already invalid.
+        logger.warning("Could not revoke the Twitch token: %s", e)
+
+
+def chaturbate_login_complete(url: QUrl, has_session: bool) -> bool:
+    """Is the Chaturbate sign-in window done?
+
+    Only once the site has set its session cookie and the page has left the
+    sign-in flow. The URL alone proves nothing: the logo and "Sign up" on the
+    login page lead off it without signing anyone in. And the cookie alone
+    must not cut short a step that is still on a sign-in page.
+    """
+    from ...chat.chaturbate_web_chat import _CHATURBATE_HOSTS
+    from ...chat.youtube_web_chat import host_matches
+
+    if not has_session:
+        return False
+    return host_matches(url.host(), _CHATURBATE_HOSTS) and not url.path().startswith("/auth/")
 
 
 class _YouTubeLoginWindow(QWidget):
@@ -170,7 +211,10 @@ class _ChaturbateLoginWindow(QWidget):
                 )
                 self._web_view = QWebEngineView(self)
                 self._web_view.setPage(self._page)
-                self._web_view.urlChanged.connect(self._on_url_changed)
+                # Either can come last: the session cookie, or the redirect
+                # away from the sign-in page. Check on both.
+                self._web_view.urlChanged.connect(self._check_login_complete)
+                profile.cookieStore().cookieAdded.connect(self._check_login_complete)
                 layout.addWidget(self._web_view)
 
         self._active = False
@@ -191,17 +235,20 @@ class _ChaturbateLoginWindow(QWidget):
         self.raise_()
         self.activateWindow()
 
-    def _on_url_changed(self, url: QUrl) -> None:
-        """Detect login completion (navigated to chaturbate.com main page)."""
-        if not self._active:
+    def _check_login_complete(self, *_args: object) -> None:
+        """Finish once there is a session and the page has left the sign-in flow."""
+        if not self._active or self._web_view is None:
             return
-        path = url.path()
-        host = url.host()
-        # After login, Chaturbate redirects to "/" or "/followed-cams/" etc.
-        if host and "chaturbate.com" in host and path != "/auth/login/":
-            # Check it's not another auth page
-            if not path.startswith("/auth/"):
-                self._finish(True)
+        url = self._web_view.url()
+        # The URL test is the cheap one; cookies are only consulted (the
+        # tracker reads the profile's database) once it passes.
+        if not chaturbate_login_complete(url, has_session=True):
+            return
+
+        from ...chat.chaturbate_web_chat import has_chaturbate_login
+
+        if chaturbate_login_complete(url, has_chaturbate_login()):
+            self._finish(True)
 
     def _finish(self, success: bool) -> None:
         if not self._active:
@@ -501,13 +548,32 @@ class AccountsTab(QScrollArea):
 
     def _on_twitch_logout(self) -> None:
         """Handle Twitch logout."""
-        self.app.settings.twitch.access_token = ""
-        self.app.settings.twitch.login_name = ""
-        self.app.settings.twitch.browser_auth_token = ""
-        self.app.settings.twitch.login_name = ""
+        from ....api.twitch import DEFAULT_CLIENT_ID
+
+        twitch = self.app.settings.twitch
+        token = twitch.access_token
+        client_id = twitch.client_id or DEFAULT_CLIENT_ID
+
+        twitch.access_token = ""
+        twitch.refresh_token = ""
+        twitch.browser_auth_token = ""
+        twitch.login_name = ""
         self.app.save_settings()
         self._update_twitch_status()
         self._update_account_buttons()
+
+        # Open chats and the whisper listener are still signed in with the old
+        # token; reconnect them so they are anonymous now, not after a restart.
+        if self.app.chat_manager:
+            self.app.chat_manager.reconnect_twitch()
+
+        if token:
+            threading.Thread(
+                target=_revoke_twitch_token,
+                args=(client_id, token),
+                daemon=True,
+                name="twitch-revoke",
+            ).start()
 
     def _on_import_follows(self) -> None:
         """Handle import follows."""
@@ -608,10 +674,17 @@ class AccountsTab(QScrollArea):
             )
 
     def _on_yt_clear_cookies(self) -> None:
-        """Clear YouTube cookies from the shared web profile."""
-        from ...chat.youtube_web_chat import clear_youtube_cookies
+        """Log out of YouTube: the web profile's cookies and any older credentials."""
+        from ...chat import youtube_web_chat
 
-        clear_youtube_cookies()
+        youtube_web_chat.clear_youtube_cookies()
+        # Versions that imported cookies from a browser kept them in settings
+        # (keyring, or the JSON file without one). Nothing writes them any
+        # more, so this is the only place they can be removed.
+        self.app.settings.youtube.cookies = ""
+        self.app.settings.youtube.login_name = ""
+        self.app.save_settings()
+        self.yt_login_name_label.setText("Not detected yet")
         self._update_yt_status()
 
     def _on_yt_import_subs(self) -> None:

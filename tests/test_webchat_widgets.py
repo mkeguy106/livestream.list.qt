@@ -40,6 +40,27 @@ def qapp() -> QApplication:
     return app
 
 
+@pytest.fixture(autouse=True)
+def no_real_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test here may start a real browser, whatever code it is run against.
+
+    The `opened` fixture replaces the `open_url` the widgets call, but that
+    only helps while the code under test still goes through that name. Cutting
+    the helper's worker and Python's `webbrowser` as well keeps a run against
+    older or changed code from opening tabs on the desktop.
+
+    Qt's own opener (a QLabel with openExternalLinks) is C++ and cannot be
+    stubbed from here, so these tests never simulate a mouse click on a link:
+    they emit `linkActivated` directly, which does not go through it.
+    """
+    import webbrowser
+
+    from livestream_list.core import urls
+
+    monkeypatch.setattr(urls, "_open", lambda url: None)
+    monkeypatch.setattr(webbrowser, "open", lambda *args, **kwargs: False)
+
+
 @pytest.fixture
 def opened(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     """Record what the widgets hand to open_url instead of launching a browser."""
