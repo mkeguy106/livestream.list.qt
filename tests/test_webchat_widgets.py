@@ -151,14 +151,42 @@ def test_offline_youtube_channel_says_there_is_no_livestream(
     qapp: QApplication, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     widget = _youtube(monkeypatch, profile=object(), video_id=None)
-    assert _placeholder_texts(widget) == ["No active livestream"]
+    assert _placeholder_texts(widget) == [
+        "No live stream was found for this channel, so there is no chat to show. "
+        "Open the chat again once the channel is live."
+    ]
 
 
 def test_missing_webengine_says_embedded_chat_is_unavailable(
     qapp: QApplication, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     widget = _youtube(monkeypatch, profile=None, video_id="abc123")
-    assert _placeholder_texts(widget) == ["YouTube embedded chat unavailable"]
+    assert _placeholder_texts(widget) == [
+        "YouTube chat needs the Qt WebEngine component, which is missing from this install."
+    ]
+
+
+def test_missing_webengine_is_explained_for_chaturbate_too(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    widget = _chaturbate(monkeypatch)
+    texts = [
+        label.text()
+        for label in widget.findChildren(QLabel, options=Qt.FindChildOption.FindDirectChildrenOnly)
+    ]
+    assert texts == [
+        "Chaturbate chat needs the Qt WebEngine component, which is missing from this install."
+    ]
+
+
+def test_placeholder_wraps_and_is_never_markup(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sentences are longer than the chat window's minimum width.
+    widget = _youtube(monkeypatch, profile=None, video_id="abc123")
+    (label,) = widget.findChildren(QLabel, options=Qt.FindChildOption.FindDirectChildrenOnly)
+    assert label.wordWrap()
+    assert label.textFormat() == Qt.TextFormat.PlainText
 
 
 # --- banners (web-engine finding 6, security findings 5 and 7) ---------------

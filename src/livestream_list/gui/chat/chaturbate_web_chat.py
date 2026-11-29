@@ -19,11 +19,12 @@ from ..safe_text import plain_tooltip, safe_link
 from ..theme import get_theme, is_dark_mode
 from .chat_widget import DismissibleBanner
 from .youtube_web_chat import (
+    MSG_NO_WEBENGINE,
     CookieTracker,
     connect_cookie_tracker,
     create_web_page,
     host_matches,
-    route_banner_links,
+    make_placeholder,
 )
 
 if TYPE_CHECKING:
@@ -398,13 +399,19 @@ _REMOVE_COVER_JS = "(function(){var c=document.getElementById('llqt-cover');if(c
 
 _MAX_ISOLATION_ATTEMPTS = 5
 
-_MSG_LOAD_FAILED = "Chaturbate could not be loaded."
+# Shown in the notice above the page, next to its Reload button. Each says
+# what happened and what the user can do. The page under the notice stays as
+# Chaturbate served it, and stays usable.
+_MSG_LOAD_FAILED = "Chaturbate could not be loaded. Check your connection, then reload."
 _MSG_CHAT_NOT_FOUND = (
-    "The chat panel was not found on this page. "
-    "The site may be asking you to sign in or to confirm you are human."
+    "The chat was not found on this page. Chaturbate may be asking you to log in "
+    "or to confirm you are human: do that in the page below, then reload."
 )
-_MSG_SETUP_FAILED = "The chat could not be set up on this page."
-_MSG_TIMEOUT = "The chat is taking a long time to load."
+_MSG_SETUP_FAILED = (
+    "The chat could not be separated from the rest of the page, "
+    "so the whole page is shown. Reload to try again."
+)
+_MSG_TIMEOUT = "The chat is taking a long time to load. Keep waiting, or reload."
 
 
 def _parse_isolation_result(result: object) -> tuple[str, dict[str, Any]]:
@@ -468,13 +475,11 @@ class ChaturbateWebChatWidget(QWidget):
         # Stream title banner
         self._title_banner = DismissibleBanner(clickable_links=True)
         self._title_banner.dismissed.connect(self._on_title_dismissed)
-        route_banner_links(self._title_banner)
         layout.addWidget(self._title_banner)
 
         # Socials banner
         self._socials_banner = DismissibleBanner(clickable_links=True)
         self._socials_banner.dismissed.connect(self._on_socials_dismissed)
-        route_banner_links(self._socials_banner)
         self._socials_banner.hide()
         layout.addWidget(self._socials_banner)
 
@@ -511,9 +516,8 @@ class ChaturbateWebChatWidget(QWidget):
         if not profile:
             self._web_view = None
             self._chat_page = None
-            placeholder = QLabel("Chaturbate embedded chat unavailable")
-            placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(placeholder, 1)
+            msg = MSG_NO_WEBENGINE.format(platform=livestream.channel.platform.label)
+            layout.addWidget(make_placeholder(msg), 1)
         else:
             from PySide6.QtGui import QColor
             from PySide6.QtWebEngineCore import QWebEngineScript

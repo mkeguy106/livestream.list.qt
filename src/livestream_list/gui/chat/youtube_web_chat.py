@@ -450,15 +450,25 @@ def create_web_page(
     return page
 
 
-def route_banner_links(banner: DismissibleBanner) -> None:
-    """Open a banner's links through `open_url` rather than QDesktopServices.
+# Shown in place of the chat when there is nothing to embed. Each says why
+# and, where there is something to do about it, what.
+MSG_NO_WEBENGINE = (
+    "{platform} chat needs the Qt WebEngine component, which is missing from this install."
+)
+MSG_NOT_LIVE = (
+    "No live stream was found for this channel, so there is no chat to show. "
+    "Open the chat again once the channel is live."
+)
 
-    `open_url` accepts http(s) only, whatever markup reached the label.
-    """
-    for label in banner.findChildren(QLabel):
-        if label.openExternalLinks():
-            label.setOpenExternalLinks(False)
-            label.linkActivated.connect(open_url)
+
+def make_placeholder(text: str) -> QLabel:
+    """A centred, wrapping line of text to show where the chat would be."""
+    placeholder = QLabel(text)
+    placeholder.setTextFormat(Qt.TextFormat.PlainText)
+    placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    placeholder.setWordWrap(True)
+    placeholder.setContentsMargins(16, 16, 16, 16)
+    return placeholder
 
 
 class YouTubeWebChatWidget(QWidget):
@@ -496,13 +506,11 @@ class YouTubeWebChatWidget(QWidget):
         # Stream title banner
         self._title_banner = DismissibleBanner(clickable_links=True)
         self._title_banner.dismissed.connect(self._on_title_dismissed)
-        route_banner_links(self._title_banner)
         layout.addWidget(self._title_banner)
 
         # Socials banner
         self._socials_banner = DismissibleBanner(clickable_links=True)
         self._socials_banner.dismissed.connect(self._on_socials_dismissed)
-        route_banner_links(self._socials_banner)
         self._socials_banner.hide()
         layout.addWidget(self._socials_banner)
 
@@ -511,10 +519,11 @@ class YouTubeWebChatWidget(QWidget):
             # No active livestream or QWebEngine unavailable — show placeholder
             self._web_view = None
             self._chat_page = None
-            msg = "YouTube embedded chat unavailable" if not profile else "No active livestream"
-            placeholder = QLabel(msg)
-            placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(placeholder, 1)
+            if not profile:
+                msg = MSG_NO_WEBENGINE.format(platform=livestream.channel.platform.label)
+            else:
+                msg = MSG_NOT_LIVE
+            layout.addWidget(make_placeholder(msg), 1)
         else:
             from PySide6.QtWebEngineWidgets import QWebEngineView
 
