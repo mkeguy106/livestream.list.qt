@@ -36,8 +36,10 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListView,
+    QMenu,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QStyle,
     QStyleOptionFrame,
     QStyleOptionViewItem,
@@ -78,6 +80,20 @@ if TYPE_CHECKING:
     from ...chat.spellcheck import SpellChecker
 
 logger = logging.getLogger(__name__)
+
+# A link with no attributes but its address, as safe_link() writes them. The
+# address is escaped by the caller, so it cannot contain a quote.
+_UNSTYLED_LINK_RE = re.compile(r'<a href="([^"]*)">')
+
+# href of the "Log in..." link in the not-logged-in banner. It is not a web
+# address: clicking it asks the chat window to open Preferences > Accounts.
+LOGIN_LINK = "app:log-in"
+
+# How long a confirmation line ("Blocked ...") stays up.
+NOTICE_DURATION_MS = 10_000
+
+# A wait shorter than this is over before anyone could click "Reconnect now".
+MIN_DELAY_FOR_RECONNECT_BUTTON = 3
 
 # Regex to find !command patterns in stream titles
 COMMAND_PATTERN = re.compile(r"(!\w+)")
@@ -215,6 +231,8 @@ class DismissibleBanner(QWidget):
     def __init__(self, parent: QWidget | None = None, clickable_links: bool = True):
         super().__init__(parent)
         self._clickable_external = clickable_links
+        self._markup = ""  # the text as the caller set it
+        self._link_color = ""  # set with the banner colors
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -264,7 +282,21 @@ class DismissibleBanner(QWidget):
 
     def setText(self, text: str) -> None:  # noqa: N802
         """Set the banner text."""
-        self._label.setText(text)
+        self._markup = text
+        self._label.setText(self._with_link_color(text))
+
+    def _with_link_color(self, markup: str) -> str:
+        """Give links that carry no style of their own the banner's text color.
+
+        Qt draws an unstyled link in the application palette's link color,
+        the desktop's blue, which is unreadable on a dark banner. Neither a
+        stylesheet (there is no "QLabel a" selector) nor the label's palette
+        changes that; only a style on the link does. Links keep their
+        underline, which is what tells them from the text around them.
+        """
+        if not self._link_color:
+            return markup
+        return _UNSTYLED_LINK_RE.sub(rf'<a href="\1" style="color: {self._link_color};">', markup)
 
     def setToolTip(self, text: str) -> None:  # noqa: N802
         """Set tooltip on the label."""
@@ -288,11 +320,10 @@ class DismissibleBanner(QWidget):
                 border: none;
                 border-bottom: 1px solid #333;
             }}
-            QLabel a {{
-                color: #6db3f2;
-                text-decoration: none;
-            }}
         """)
+        self._link_color = text_color
+        if self._markup:
+            self._label.setText(self._with_link_color(self._markup))
         # Style the overlay close button - semi-transparent, rounds nicely
         self._close_btn.setStyleSheet(f"""
             QPushButton {{
@@ -681,6 +712,8 @@ class ChatWidget(QWidget, ChatSearchMixin):
     settings_changed = Signal()  # any chat setting toggled
     whisper_requested = Signal(str, str)  # partner_display_name, partner_user_id
     always_on_top_changed = Signal(bool)
+    login_requested = Signal()  # the "Log in..." link: open Preferences > Accounts
+    reconnect_requested = Signal(str)  # channel_key: reconnect this chat now
 
     def __init__(
         self,
@@ -745,6 +778,10 @@ class ChatWidget(QWidget, ChatSearchMixin):
         # that is already connected is not told so.
         self._disconnected = False
         self._offline_notice_shown = False
+        self._reconnect_remaining = 0
+        self._reconnect_skippable = False  # the wait is long enough to offer skipping
+        self._reconnect_gave_up = False  # the worker has stopped retrying
+        self._login_banner_message = ""  # the not-logged-in line while it applies
         self._last_send_at: float | None = None  # time.monotonic() of the last send
         self._slow_mode_exempt = False  # our own badges exempt us (mod, VIP, ...)
         self._slow_mode_had_focus = False
@@ -858,22 +895,36 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
         layout.addWidget(self._list_view)
 
-        # Connecting indicator (shown until connection is established)
+        # Connection status: "Connecting...", the reconnect countdown, or the
+        # give-up message, with a button where there is something to do about
+        # it. It fills the tab until there are messages to show; after that
+        # it is a strip under them (see _show_connection_status).
+        self._connection_status = QWidget()
+        self._connection_status.setObjectName("chat_connection_status")
+        status_layout = QVBoxLayout(self._connection_status)
+        status_layout.setContentsMargins(12, 8, 12, 8)
+        status_layout.setSpacing(6)
+        status_layout.addStretch(1)
         self._connecting_label = QLabel("Connecting to chat...")
         self._connecting_label.setObjectName("chat_connecting")
-        self._connecting_label.setAlignment(
-            Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
-        )
-        self._connecting_label.setSizePolicy(
-            self._connecting_label.sizePolicy().horizontalPolicy(),
-            self._list_view.sizePolicy().verticalPolicy(),
-        )
-        layout.addWidget(self._connecting_label)
+        self._connecting_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._connecting_label.setWordWrap(True)
+        self._connecting_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_layout.addWidget(self._connecting_label)
+        self._reconnect_button = QPushButton("Reconnect now")
+        self._reconnect_button.setObjectName("chat_reconnect_btn")
+        self._reconnect_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reconnect_button.clicked.connect(self._on_reconnect_clicked)
+        self._reconnect_button.hide()
+        status_layout.addWidget(self._reconnect_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        status_layout.addStretch(1)
+        layout.addWidget(self._connection_status)
         if self._is_dm:
             # DM tabs don't connect — show list immediately
-            self._connecting_label.hide()
+            self._connection_status.hide()
         else:
             self._list_view.hide()
+            self._show_connection_status("Connecting to chat...")
 
         # Hype chat pinned banner (hidden by default)
         self._hype_banner = QWidget()
@@ -1091,6 +1142,21 @@ class ChatWidget(QWidget, ChatSearchMixin):
         self._reply_widget.hide()
         layout.addWidget(self._reply_widget)
 
+        # Confirmation line for an action that otherwise shows nothing
+        # ("Blocked ..."). Goes away by itself. The text can carry a display
+        # name chosen by a stranger, so it is never markup.
+        self._notice_label = QLabel()
+        self._notice_label.setObjectName("chat_notice")
+        self._notice_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._notice_label.setWordWrap(True)
+        self._notice_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._notice_label.hide()
+        layout.addWidget(self._notice_label)
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.setInterval(NOTICE_DURATION_MS)
+        self._notice_timer.timeout.connect(self._notice_label.hide)
+
         # Input area
         input_layout = QHBoxLayout()
         input_layout.setContentsMargins(4, 4, 4, 4)
@@ -1135,40 +1201,26 @@ class ChatWidget(QWidget, ChatSearchMixin):
         self._emote_picker = EmotePickerWidget(self)
         self._emote_picker.emote_selected.connect(self._insert_emote)
 
-        # Auth feedback banner (shown when not authenticated)
+        # Banner under the input. Says "not logged in" with a link to log in,
+        # or shows an error (a refused send, a failed lookup).
         theme = get_theme()
         banner_bg = theme.chat_banner_bg
         banner_text = theme.chat_banner_text
         banner_border = theme.border
 
-        self._auth_banner = QLabel("Not logged in \u2014 chat is read-only")
-        # Also shows error strings from the server; never markup
+        self._auth_banner = QLabel()
+        # Error strings can quote the server: those are set as plain text
+        # (set_plain_text). Only the not-logged-in line, built here, is markup.
         self._auth_banner.setTextFormat(Qt.TextFormat.PlainText)
+        self._auth_banner.setWordWrap(True)
         self._auth_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._auth_banner_style = f"""
-            QLabel {{
-                background-color: {banner_bg};
-                color: {banner_text};
-                border: 1px solid {banner_border};
-                border-radius: 3px;
-                padding: 4px 8px;
-                font-size: 11px;
-            }}
-        """
-        sc = QColor(theme.chat_system_message)
-        sc.setAlpha(50)
-        rgba = f"rgba({sc.red()}, {sc.green()}, {sc.blue()}, {sc.alpha()})"
-        self._auth_banner_error_style = f"""
-            QLabel {{
-                background-color: {rgba};
-                color: {theme.chat_system_message};
-                border: 1px solid {theme.chat_system_message};
-                border-radius: 3px;
-                padding: 4px 8px;
-                font-size: 11px;
-            }}
-        """
-        self._auth_banner.setStyleSheet(self._auth_banner_style)
+        self._auth_banner.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse
+            | Qt.TextInteractionFlag.LinksAccessibleByKeyboard
+        )
+        self._auth_banner.linkActivated.connect(self._on_auth_banner_link)
+        self._auth_banner_shows_error = False
+        self._update_auth_banner_styles()
         self._auth_banner.hide()
         layout.addWidget(self._auth_banner)
 
@@ -1313,9 +1365,9 @@ class ChatWidget(QWidget, ChatSearchMixin):
         if self._slow_mode_exempt and self._slow_mode_timer.isActive():
             self._restore_input_after_slow_mode()
 
-        # Hide the "Waiting for messages" indicator on first message
-        if self._connecting_label.isVisible():
-            self._connecting_label.hide()
+        # A message arriving means the chat is up, whatever the status says
+        if not self._connection_status.isHidden():
+            self._hide_connection_status()
 
         # Show hype chat banner for paid pinned messages
         for msg in filtered:
@@ -1383,27 +1435,50 @@ class ChatWidget(QWidget, ChatSearchMixin):
         """Hide the connecting indicator and show the message list."""
         self._disconnected = False
         self._hide_offline_notice()
-        self._connecting_label.hide()
+        self._hide_connection_status()
         self._list_view.show()
-        # Stop any active reconnect countdown
-        if hasattr(self, "_reconnect_timer") and self._reconnect_timer.isActive():
-            self._reconnect_timer.stop()
 
     def set_disconnected(self) -> None:
         """Show a disconnected message alongside the message list."""
         self._disconnected = True
-        self._connecting_label.setText("Disconnected. Reconnecting\u2026")
-        self._connecting_label.show()
+        # The worker announces how long it will wait a moment later
+        # (set_reconnecting), or that it will not retry (set_reconnect_failed).
+        self._show_connection_status("Chat disconnected. Reconnecting\u2026")
         # Keep _list_view visible so user can still see past messages
+
+    def _show_connection_status(self, text: str, action: str = "") -> None:
+        """Show the connection status line, with a button named ``action`` if given.
+
+        With no messages on screen it fills the tab. Once there are messages
+        it is a strip under them: sharing the space evenly, as it once did,
+        cut the message list in half on every dropped connection.
+        """
+        self._connecting_label.setText(text)
+        self._reconnect_button.setText(action)
+        self._reconnect_button.setVisible(bool(action))
+        fill = self._list_view.isHidden()
+        policy = self._connection_status.sizePolicy()
+        policy.setVerticalPolicy(
+            QSizePolicy.Policy.Expanding if fill else QSizePolicy.Policy.Maximum
+        )
+        self._connection_status.setSizePolicy(policy)
+        self._connection_status.show()
+
+    def _hide_connection_status(self) -> None:
+        self._connection_status.hide()
+        self._reconnect_button.hide()
+        self._reconnect_gave_up = False
+        # Stop any active reconnect countdown
+        if hasattr(self, "_reconnect_timer"):
+            self._reconnect_timer.stop()
 
     def _show_offline_notice(self) -> None:
         """Tell the user their message was held back because chat is offline."""
-        self._offline_notice_shown = True
-        set_plain_text(
-            self._auth_banner, "Not connected \u2014 message not sent. It is still in the box."
+        self._show_banner_error(
+            "Not connected \u2014 your message was not sent. "
+            "It is still in the box; send it again once chat reconnects."
         )
-        self._auth_banner.setStyleSheet(self._auth_banner_error_style)
-        self._auth_banner.show()
+        self._offline_notice_shown = True
         self._restriction_banner.hide()
 
     def _hide_offline_notice(self) -> None:
@@ -1414,9 +1489,10 @@ class ChatWidget(QWidget, ChatSearchMixin):
     def set_reconnecting(self, delay: float) -> None:
         """Show a reconnecting countdown alongside the message list."""
         self._disconnected = True
-        self._reconnect_remaining = int(delay)
+        # Rounded up: the first wait is about a second, and "in 0s" is wrong
+        self._reconnect_remaining = max(1, math.ceil(delay))
+        self._reconnect_skippable = self._reconnect_remaining >= MIN_DELAY_FOR_RECONNECT_BUTTON
         self._update_reconnect_label()
-        self._connecting_label.show()
         if not hasattr(self, "_reconnect_timer"):
             self._reconnect_timer = QTimer(self)
             self._reconnect_timer.setInterval(1000)
@@ -1424,25 +1500,47 @@ class ChatWidget(QWidget, ChatSearchMixin):
         self._reconnect_timer.start()
 
     def set_reconnect_failed(self) -> None:
-        """Show a permanent connection lost message."""
+        """Say that reconnecting has stopped, and what the user can do."""
         self._disconnected = True
         if hasattr(self, "_reconnect_timer"):
             self._reconnect_timer.stop()
-        self._connecting_label.setText("Connection lost. Could not reconnect.")
-        self._connecting_label.show()
+        # The worker has exited: nothing more happens unless the user acts.
+        # "Reconnect" starts a fresh connection. A login the platform no
+        # longer accepts needs replacing first.
+        self._reconnect_gave_up = True
+        self._show_connection_status(
+            "Chat disconnected and will not reconnect on its own. "
+            "Reconnect to try again. If that keeps failing, log in again in "
+            "Preferences > Accounts.",
+            action="Reconnect",
+        )
+
+    def _on_reconnect_clicked(self) -> None:
+        """Reconnect now: skip the countdown, or start again after giving up."""
+        if hasattr(self, "_reconnect_timer"):
+            self._reconnect_timer.stop()
+        gave_up = self._reconnect_gave_up
+        self._reconnect_gave_up = False
+        self._show_connection_status("Connecting to chat..." if gave_up else "Reconnecting\u2026")
+        self.reconnect_requested.emit(self.channel_key)
 
     def _reconnect_countdown_tick(self) -> None:
         """Decrement the reconnect countdown label each second."""
         self._reconnect_remaining -= 1
         if self._reconnect_remaining <= 0:
             self._reconnect_timer.stop()
-            self._connecting_label.setText("Reconnecting\u2026")
+            # The attempt is under way: there is no wait left to skip
+            self._show_connection_status("Reconnecting\u2026")
         else:
             self._update_reconnect_label()
 
     def _update_reconnect_label(self) -> None:
         """Update the reconnect label with the current countdown."""
-        self._connecting_label.setText(f"Reconnecting in {self._reconnect_remaining}s\u2026")
+        self._reconnect_gave_up = False
+        self._show_connection_status(
+            f"Chat disconnected. Reconnecting in {self._reconnect_remaining}s\u2026",
+            action="Reconnect now" if self._reconnect_skippable else "",
+        )
 
     def set_authenticated(self, state: bool) -> None:
         """Enable or disable the input based on authentication state."""
@@ -1455,18 +1553,90 @@ class ChatWidget(QWidget, ChatSearchMixin):
                 self._input.setPlaceholderText(f"Whisper to {self._dm_partner_name}...")
             else:
                 self._input.setPlaceholderText("Send a message...")
+            self._login_banner_message = ""
             self._auth_banner.hide()
         else:
             if self._is_dm:
-                platform_name = "Twitch"
+                self._input.setPlaceholderText("Log in to Twitch to whisper")
+                message = "Not logged in to Twitch \u2014 whispers cannot be sent or received."
             elif self.livestream:
-                platform_name = self.livestream.channel.platform.value.title()
+                platform_name = self.livestream.channel.platform.label
+                self._input.setPlaceholderText(f"Log in to {platform_name} to chat")
+                message = f"Not logged in \u2014 {platform_name} chat is read-only."
             else:
-                platform_name = "chat"
-            self._input.setPlaceholderText(f"Log in to {platform_name} to chat")
-            self._auth_banner.setText(f"Not logged in \u2014 {platform_name} chat is read-only")
+                self._input.setPlaceholderText("Log in to chat")
+                message = "Not logged in \u2014 chat is read-only."
+            self._show_login_banner(message)
+
+    def _show_login_banner(self, message: str) -> None:
+        """Show ``message`` in the banner, followed by a "Log in..." link."""
+        self._login_banner_message = message
+        self._auth_banner_shows_error = False
+        self._auth_banner.setStyleSheet(self._auth_banner_style)
+        # The link takes the banner's own text color. Left to the palette it
+        # is the desktop's link blue, which is unreadable on a dark banner.
+        self._auth_banner.setTextFormat(Qt.TextFormat.RichText)
+        self._auth_banner.setText(
+            f'{escape(message)} <a href="{LOGIN_LINK}" '
+            f'style="color: {self._auth_banner_text_color};">Log in...</a>'
+        )
+        self._auth_banner.show()
+
+    def _show_banner_error(self, message: str) -> None:
+        """Show an error in the banner. The text can quote the server: never markup."""
+        self._offline_notice_shown = False  # the banner is being reused
+        self._auth_banner_shows_error = True
+        set_plain_text(self._auth_banner, message)
+        self._auth_banner.setStyleSheet(self._auth_banner_error_style)
+        self._auth_banner.show()
+
+    def _on_auth_banner_link(self, href: str) -> None:
+        """The banner's only link is "Log in..."; nothing else is followed."""
+        if href == LOGIN_LINK:
+            self.login_requested.emit()
+
+    def _update_auth_banner_styles(self) -> None:
+        """(Re)build the banner's two looks from the current theme."""
+        theme = get_theme()
+        self._auth_banner_text_color = theme.chat_banner_text
+        self._auth_banner_style = f"""
+            QLabel {{
+                background-color: {theme.chat_banner_bg};
+                color: {theme.chat_banner_text};
+                border: 1px solid {theme.border};
+                border-radius: 3px;
+                padding: 4px 8px;
+                font-size: 11px;
+            }}
+        """
+        sc = QColor(theme.chat_system_message)
+        sc.setAlpha(50)
+        rgba = f"rgba({sc.red()}, {sc.green()}, {sc.blue()}, {sc.alpha()})"
+        self._auth_banner_error_style = f"""
+            QLabel {{
+                background-color: {rgba};
+                color: {theme.chat_system_message};
+                border: 1px solid {theme.chat_system_message};
+                border-radius: 3px;
+                padding: 4px 8px;
+                font-size: 11px;
+            }}
+        """
+        if self._auth_banner_shows_error:
+            self._auth_banner.setStyleSheet(self._auth_banner_error_style)
+        elif self._login_banner_message:
+            # Redraw the line (the link carries its color), shown or not
+            was_hidden = self._auth_banner.isHidden()
+            self._show_login_banner(self._login_banner_message)
+            self._auth_banner.setHidden(was_hidden)
+        else:
             self._auth_banner.setStyleSheet(self._auth_banner_style)
-            self._auth_banner.show()
+
+    def _show_notice(self, text: str) -> None:
+        """Show a confirmation line above the input for a few seconds."""
+        set_plain_text(self._notice_label, text)
+        self._notice_label.show()
+        self._notice_timer.start()
 
     def show_error(self, message: str) -> None:
         """Show an error message in the appropriate banner."""
@@ -1489,9 +1659,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
             self._restriction_banner.show()
             self._auth_banner.hide()
         else:
-            set_plain_text(self._auth_banner, message)
-            self._auth_banner.setStyleSheet(self._auth_banner_error_style)
-            self._auth_banner.show()
+            self._show_banner_error(message)
             self._restriction_banner.hide()
 
     def _handle_slow_mode_rejection(self, message: str) -> None:
@@ -1730,6 +1898,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
             self._raid_auto_hide_timer,
             self._resize_timer,
             getattr(self, "_reconnect_timer", None),
+            self._notice_timer,
             self._input._check_timer,
             self._input._green_timer,
         ]
@@ -1894,8 +2063,6 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
     def _on_context_menu(self, pos: QPoint) -> None:
         """Show context menu on right-click."""
-        from PySide6.QtWidgets import QMenu
-
         index = self._list_view.indexAt(pos)
         menu = QMenu(self)
 
@@ -1910,10 +2077,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
         if index.isValid():
             message = index.data(MessageRole)
             if message and isinstance(message, ChatMessage):
-                # Owned by the menu, so it goes when the menu does
-                user_menu = UserContextMenu(message.user, self.settings, parent=menu)
-                user_menu.nickname_changed.connect(self._on_nickname_changed)
-                user_menu.note_changed.connect(self._on_note_changed)
+                user_menu = self._make_user_menu(message.user, menu)
                 for action in user_menu.actions():
                     menu.addAction(action)
 
@@ -1946,6 +2110,29 @@ class ChatWidget(QWidget, ChatSearchMixin):
         # A fresh menu is built for every click; without this each one stayed
         # alive as a hidden child of the widget until the tab closed.
         menu.deleteLater()
+
+    def _make_user_menu(self, user: ChatUser, parent: QWidget) -> UserContextMenu:
+        """Build the per-user actions. Owned by ``parent``, so it goes when that does."""
+        user_menu = UserContextMenu(user, self.settings, parent=parent)
+        user_menu.nickname_changed.connect(self._on_nickname_changed)
+        user_menu.note_changed.connect(self._on_note_changed)
+        name = user.display_name
+        user_menu.user_blocked.connect(lambda _key: self._on_user_blocked(name))
+        user_menu.user_unblocked.connect(lambda _key: self._on_user_unblocked(name))
+        return user_menu
+
+    def _on_user_blocked(self, display_name: str) -> None:
+        """Confirm a block, which otherwise changes nothing the user can see."""
+        # What is already on screen stays; only later messages are dropped.
+        self._show_notice(
+            f"Blocked {display_name}. New messages from them are hidden. "
+            "To undo: Preferences > Chat > Blocked Users."
+        )
+        self._save_settings()
+
+    def _on_user_unblocked(self, display_name: str) -> None:
+        self._show_notice(f"Unblocked {display_name}.")
+        self._save_settings()
 
     def _can_reply_to(self, message: ChatMessage) -> bool:
         """Whether "Reply" makes sense for ``message``."""
@@ -2701,11 +2888,35 @@ class ChatWidget(QWidget, ChatSearchMixin):
                 border: none;
             }}
 
-            /* Connecting indicator */
+            /* Connection status: connecting, reconnect countdown, gave up */
+            #chat_connection_status {{
+                background-color: {theme.chat_bg};
+            }}
             #chat_connecting {{
                 background-color: {theme.chat_bg};
                 color: {theme.text_muted};
                 font-size: 13px;
+            }}
+            #chat_reconnect_btn {{
+                background-color: {theme.accent};
+                color: {accent_text};
+                border: none;
+                border-radius: 4px;
+                padding: 5px 14px;
+                font-size: 12px;
+            }}
+            #chat_reconnect_btn:hover {{
+                background-color: {theme.accent_hover};
+            }}
+
+            /* Confirmation line above the input ("Blocked ...") */
+            #chat_notice {{
+                background-color: {theme.chat_banner_bg};
+                color: {theme.chat_banner_text};
+                border: 1px solid {theme.border};
+                border-radius: 3px;
+                padding: 4px 8px;
+                font-size: 11px;
             }}
 
             /* New messages button */
@@ -2790,6 +3001,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
         # Update banners AFTER main stylesheet to prevent cascade override
         self._title_banner.applyBannerStyle(theme.chat_banner_bg, theme.chat_banner_text)
         self._socials_banner.applyBannerStyle(theme.chat_banner_bg, theme.chat_banner_text)
+        self._update_auth_banner_styles()
 
         # Update delegate theme and force repaint to show new colors
         self._delegate.apply_theme()
@@ -2803,8 +3015,16 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
     def _show_settings_menu(self) -> None:
         """Show a popup menu with quick chat toggles."""
-        from PySide6.QtWidgets import QMenu
+        menu = self._build_settings_menu()
+        # Show menu above the button
+        btn = self._settings_button
+        pos = btn.mapToGlobal(btn.rect().topLeft())
+        pos.setY(pos.y() - menu.sizeHint().height())
+        menu.exec(pos)
+        menu.deleteLater()  # built anew for every click
 
+    def _build_settings_menu(self) -> QMenu:
+        """Build the gear menu: quick chat toggles and the way to the rest."""
         theme = get_theme()
         menu = QMenu(self)
         menu.setStyleSheet(f"""
@@ -2821,7 +3041,8 @@ class ChatWidget(QWidget, ChatSearchMixin):
             }}
         """)
 
-        # Name colors toggle
+        # Name colors toggle. One name for it everywhere: Preferences > Chat
+        # is worded to match this item.
         color_action = menu.addAction("Show Name Colors")
         color_action.setCheckable(True)
         color_action.setChecked(self.settings.use_platform_name_colors)
@@ -2902,15 +3123,10 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
         menu.addSeparator()
 
-        more_action = menu.addAction("More Settings...")
+        # Opens the Preferences dialog on its Chat tab
+        more_action = menu.addAction("Chat Preferences...")
         more_action.triggered.connect(self.settings_clicked.emit)
-
-        # Show menu above the button
-        btn = self._settings_button
-        pos = btn.mapToGlobal(btn.rect().topLeft())
-        pos.setY(pos.y() - menu.sizeHint().height())
-        menu.exec(pos)
-        menu.deleteLater()  # built anew for every click
+        return menu
 
     def _toggle_name_colors(self, checked: bool) -> None:
         """Toggle user-defined name colors."""

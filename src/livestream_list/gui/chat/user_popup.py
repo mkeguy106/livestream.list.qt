@@ -61,7 +61,7 @@ class UserContextMenu(QMenu):
         user_key = f"{user.platform.value}:{user.id}"
 
         # Header: display name + platform
-        header = self.addAction(f"{user.display_name} ({user.platform.value})")
+        header = self.addAction(f"{user.display_name} ({user.platform.label})")
         header.setEnabled(False)
         header_font = header.font()
         header_font.setBold(True)
