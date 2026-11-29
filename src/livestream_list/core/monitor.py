@@ -1,11 +1,15 @@
 """Stream monitoring service."""
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
+import tempfile
 import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from ..api.base import BaseApiClient, describe_error
@@ -58,6 +62,51 @@ def platform_deadline(channel_count: int) -> float:
     return max(PLATFORM_REFRESH_TIMEOUT, PLATFORM_REFRESH_TIMEOUT_PER_CHANNEL * channel_count)
 
 
+def _write_json_atomic(path: Path, data: Any) -> None:
+    """Write JSON so a crash leaves the old file or the new one, never part of one.
+
+    Opening the real file for writing truncates it first, so a crash, a power
+    cut or a full disk part-way through left it empty or cut short.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _keep_unreadable_copy(path: Path) -> Path | None:
+    """Copy a file that could not be read in full to "<name>.corrupt-<time>".
+
+    Returns the copy, or None if none could be made. A file that already has
+    an identical copy is not copied again, so a file that stays broken does
+    not gain one more copy on every launch.
+    """
+    try:
+        content = path.read_bytes()
+        for existing in path.parent.glob(f"{path.name}.corrupt-*"):
+            if existing.read_bytes() == content:
+                return existing
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+        suffix = 1
+        while backup.exists():
+            suffix += 1
+            backup = path.with_name(f"{path.name}.corrupt-{stamp}-{suffix}")
+        backup.write_bytes(content)
+        return backup
+    except OSError as e:
+        logger.error(f"Could not keep a copy of {path}: {e}")
+        return None
+
+
 class StreamMonitor:
     """
     Central service for monitoring livestreams across platforms.
@@ -106,6 +155,15 @@ class StreamMonitor:
 
         # Lock for protecting channel/livestream state from concurrent access
         self._state_lock = threading.RLock()
+
+        # Serializes writes of channels.json and trash.json. Saves come from
+        # worker threads, the debounce timer thread and the GUI thread.
+        self._file_lock = threading.Lock()
+
+        # Set when channels.json could be neither read nor copied aside.
+        # Saving would then replace the only copy of the user's channel list
+        # with whatever little was loaded, so saves are refused instead.
+        self._channels_file_blocked = False
 
         # Initialize API clients
         self._init_clients()
@@ -696,14 +754,21 @@ class StreamMonitor:
                 data.append(ch_data)
         return data
 
+    def _write_channels(self) -> None:
+        """Write channels.json. Raises if it cannot, or must not, be written."""
+        # Serialize inside the lock: whichever save runs last then also holds
+        # the newest state, so an older snapshot cannot land on top of it.
+        with self._file_lock:
+            if self._channels_file_blocked:
+                raise OSError(
+                    "channels.json could not be read or copied aside, so it is not being saved over"
+                )
+            _write_json_atomic(get_data_dir() / "channels.json", self._serialize_channels())
+
     def _save_channels_sync(self) -> None:
         """Save channels to disk synchronously."""
-        path = get_data_dir() / "channels.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self._serialize_channels(), f, indent=2)
+            self._write_channels()
         except Exception as e:
             logger.error(f"Error saving channels: {e}")
 
@@ -732,59 +797,114 @@ class StreamMonitor:
         if not path.exists():
             return
 
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-
-            for ch_data in data:
-                try:
-                    platform = StreamPlatform(ch_data["platform"])
-                except ValueError:
-                    logger.warning(
-                        "Skipping channel with unknown platform: %s",
-                        ch_data.get("platform"),
-                    )
-                    continue
-                channel = Channel(
-                    channel_id=ch_data["channel_id"],
-                    platform=platform,
-                    display_name=ch_data.get("display_name"),
-                    imported_by=ch_data.get("imported_by"),
-                    dont_notify=ch_data.get("dont_notify", False),
-                    favorite=ch_data.get("favorite", False),
-                    auto_launch=ch_data.get("auto_launch", False),
-                )
-
-                if "added_at" in ch_data:
-                    try:
-                        channel.added_at = datetime.fromisoformat(ch_data["added_at"])
-                    except ValueError:
-                        pass
-
-                self._channels[channel.unique_key] = channel
-                livestream = Livestream(channel=channel)
-                # Restore last_live_time if saved
-                if "last_live_time" in ch_data:
-                    try:
-                        livestream.last_live_time = datetime.fromisoformat(
-                            ch_data["last_live_time"]
-                        )
-                    except ValueError:
-                        pass
-                self._livestreams[channel.unique_key] = livestream
-
-        except (json.JSONDecodeError, KeyError, TypeError) as e:
-            logger.error(f"Error loading channels: {e}")
-
+        self._read_channels_file(path)
         self._load_trash()
+
+    def _read_channels_file(self, path: Path) -> None:
+        """Load every readable entry of channels.json.
+
+        Whatever cannot be read is never silently lost: the next save writes
+        only what was loaded, so the file as found is copied aside first.
+        """
+        try:
+            raw = path.read_bytes()
+        except OSError as e:
+            logger.error(f"Error loading channels: {e}")
+            # Unreadable means it cannot be copied either. Leave it alone.
+            self._channels_file_blocked = True
+            return
+
+        if not raw.strip():
+            return  # Empty file: nothing to load and nothing to lose
+
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, list):
+                raise ValueError("expected a list of channels")
+        except ValueError as e:  # Includes JSONDecodeError and UnicodeDecodeError
+            logger.error(f"Error loading channels: {e}")
+            self._preserve_channels_file(path)
+            return
+
+        skipped = 0
+        for ch_data in data:
+            # One entry at a time: a single bad entry used to abort the loop
+            # and drop every channel after it.
+            try:
+                loaded = self._parse_channel_entry(ch_data)
+            except (KeyError, TypeError, ValueError, AttributeError) as e:
+                logger.warning("Skipping unreadable channel entry %.200r: %r", ch_data, e)
+                skipped += 1
+                continue
+            if loaded is None:
+                continue
+            channel, livestream = loaded
+            self._channels[channel.unique_key] = channel
+            self._livestreams[channel.unique_key] = livestream
+
+        if skipped:
+            self._preserve_channels_file(path)
+
+    def _preserve_channels_file(self, path: Path) -> None:
+        """Keep a copy of a channels.json that could not be read in full."""
+        backup = _keep_unreadable_copy(path)
+        if backup is None:
+            self._channels_file_blocked = True
+            logger.error(
+                "channels.json could not be read in full or copied aside. Channel "
+                "changes will not be saved this session, so the file is left as it is."
+            )
+        else:
+            logger.error(f"channels.json could not be read in full; a copy was kept at {backup}")
+
+    @staticmethod
+    def _parse_channel_entry(ch_data: Any) -> tuple[Channel, Livestream] | None:
+        """Build a channel from one channels.json entry.
+
+        Returns None for an entry to skip quietly (unknown platform) and
+        raises for one that is malformed.
+        """
+        if not isinstance(ch_data, dict):
+            raise TypeError("entry is not an object")
+        try:
+            platform = StreamPlatform(ch_data["platform"])
+        except ValueError:
+            logger.warning(
+                "Skipping channel with unknown platform: %s",
+                ch_data.get("platform"),
+            )
+            return None
+        channel_id = ch_data["channel_id"]
+        if not isinstance(channel_id, str) or not channel_id:
+            raise ValueError("channel_id is not a name")
+        channel = Channel(
+            channel_id=channel_id,
+            platform=platform,
+            display_name=ch_data.get("display_name"),
+            imported_by=ch_data.get("imported_by"),
+            dont_notify=ch_data.get("dont_notify", False),
+            favorite=ch_data.get("favorite", False),
+            auto_launch=ch_data.get("auto_launch", False),
+        )
+
+        if "added_at" in ch_data:
+            try:
+                channel.added_at = datetime.fromisoformat(ch_data["added_at"])
+            except (ValueError, TypeError):
+                pass
+
+        livestream = Livestream(channel=channel)
+        # Restore last_live_time if saved
+        if "last_live_time" in ch_data:
+            try:
+                livestream.last_live_time = datetime.fromisoformat(ch_data["last_live_time"])
+            except (ValueError, TypeError):
+                pass
+        return channel, livestream
 
     async def _save_channels(self) -> None:
         """Save channels to disk."""
-        path = get_data_dir() / "channels.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(self._serialize_channels(), f, indent=2)
+        self._write_channels()
 
     # --- Trash bin management ---
 
@@ -794,19 +914,19 @@ class StreamMonitor:
         if not path.exists():
             return
         try:
-            with open(path, encoding="utf-8") as f:
-                self._trash = json.load(f)
-        except (json.JSONDecodeError, TypeError) as e:
+            data = json.loads(path.read_bytes().decode("utf-8"))
+            if not isinstance(data, list):
+                raise ValueError("expected a list of trashed channels")
+            self._trash = [entry for entry in data if isinstance(entry, dict)]
+        except (ValueError, OSError) as e:  # ValueError covers bad JSON and bad UTF-8
             logger.error(f"Error loading trash: {e}")
             self._trash = []
 
     def _save_trash(self) -> None:
         """Save trash to disk."""
-        path = get_data_dir() / "trash.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self._trash, f, indent=2)
+            with self._file_lock:
+                _write_json_atomic(get_data_dir() / "trash.json", self._trash)
         except Exception as e:
             logger.error(f"Error saving trash: {e}")
 
@@ -829,6 +949,9 @@ class StreamMonitor:
                             "display_name": ch.display_name,
                             "favorite": ch.favorite,
                             "dont_notify": ch.dont_notify,
+                            "auto_launch": ch.auto_launch,
+                            "imported_by": ch.imported_by,
+                            "added_at": ch.added_at.isoformat(),
                             "trashed_at": datetime.now(timezone.utc).isoformat(),
                         }
                     )
@@ -850,7 +973,15 @@ class StreamMonitor:
                     display_name=entry.get("display_name"),
                     favorite=entry.get("favorite", False),
                     dont_notify=entry.get("dont_notify", False),
+                    auto_launch=entry.get("auto_launch", False),
+                    imported_by=entry.get("imported_by"),
                 )
+                # Entries trashed by older versions have no added_at; those
+                # keep the default, the time of the restore.
+                try:
+                    channel.added_at = datetime.fromisoformat(entry["added_at"])
+                except (KeyError, ValueError, TypeError):
+                    pass
                 if channel.unique_key not in self._channels:
                     self._channels[channel.unique_key] = channel
                     self._livestreams[channel.unique_key] = Livestream(channel=channel)
