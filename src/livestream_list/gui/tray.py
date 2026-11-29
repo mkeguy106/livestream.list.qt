@@ -150,6 +150,10 @@ class TrayIcon(QSystemTrayIcon):
         quit_action = menu.addAction("Quit")
         quit_action.triggered.connect(self._on_quit)
 
+        # The setting also changes in Preferences and on import, so bring the
+        # tick up to date whenever the menu is about to be shown.
+        menu.aboutToShow.connect(self.update_notifications_state)
+
         self.setContextMenu(menu)
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:

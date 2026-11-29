@@ -414,6 +414,9 @@ class NoOpPlacement:
     their actually-running copy and move that window instead.
     """
 
+    # MainWindow falls back to placing itself with Qt when this is False.
+    available = False
+
     def register_window(self, role, title, saved):
         pass
 
@@ -460,6 +463,11 @@ class MockApplication(QObject):
     def refresh(self, on_complete=None):
         if on_complete:
             on_complete()
+
+    def exit(self, code=0):
+        # MainWindow quits the application when it closes for good. The
+        # capture script decides for itself when to stop.
+        pass
 
 
 # ── Helpers ─────────────────────────────────────────────────────────

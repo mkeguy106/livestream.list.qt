@@ -7,9 +7,10 @@ import threading
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
-from PySide6.QtCore import QEvent, QModelIndex, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QCloseEvent,
+    QGuiApplication,
     QKeySequence,
     QMouseEvent,
     QPainter,
@@ -55,6 +56,7 @@ from .dialogs import (
     PreferencesDialog,
 )
 from .kwin_placement import PLACEMENT_ROLE_MAIN, Rect
+from .safe_text import set_plain_text
 from .stream_list import StreamListModel, StreamRole, StreamRowDelegate
 from .theme import ThemeManager, contrasting_text_color, get_app_stylesheet, get_theme
 from .window_utils import apply_always_on_top
@@ -153,7 +155,8 @@ class _WhisperBanner(QWidget):
         """Update the banner with the latest whisper sender and start flashing."""
         self._sender_name = sender_name
         self._sender_id = sender_id
-        self._label.setText(f"Whisper from {sender_name}")
+        # The sender's display name is whatever the other side chose
+        set_plain_text(self._label, f"Whisper from {sender_name}")
         self._flash_on = False
         self._set_bg(self._COLOR_A)
         self._flash_timer.start()
@@ -186,7 +189,7 @@ class _WhisperBanner(QWidget):
 class MainWindow(QMainWindow):
     """Main application window."""
 
-    _console_requested = Signal(str, str, object)  # channel_key, channel_name, process
+    _console_requested = Signal(str, str, object)  # stream_key, channel_name, output reader
     _play_blocked = Signal(str)  # status message when play is blocked
     _stream_launched = Signal(str)  # channel display name — emitted after process starts
     _room_status_checked = Signal()  # Chaturbate room status updated, repaint needed
@@ -202,8 +205,12 @@ class MainWindow(QMainWindow):
         self._platform_filter: StreamPlatform | None = None
         self._chat_launcher = ChatLauncher(app.settings.chat)
         self._force_quit = False  # When True, closeEvent quits instead of minimizing
-        self._last_clicked_index: QModelIndex | None = None  # Anchor for shift+click
-        self._console_windows: dict[str, Any] = {}  # channel_key -> ConsoleWindow
+        # Anchor row for shift+click, remembered by stream_key: a row number
+        # goes stale as soon as the list is re-sorted or filtered.
+        self._selection_anchor_key: str | None = None
+        self._last_double_click_pos: QPoint | None = None  # viewport coordinates
+        self._applied_theme: dict[str, str] | None = None  # colors last applied here
+        self._console_windows: dict[str, Any] = {}  # stream_key -> StreamlinkConsoleWindow
         self._console_requested.connect(self._open_console_window)
         self._play_blocked.connect(self.set_status)
         self._stream_launched.connect(self._on_stream_launched)
@@ -239,6 +246,8 @@ class MainWindow(QMainWindow):
             else None
         )
         self.app.placement.register_window(PLACEMENT_ROLE_MAIN, self.windowTitle(), saved)
+        if saved is not None and not self.app.placement.available:
+            self._restore_position_with_qt(saved.x, saved.y)
 
         # Central widget
         central = QWidget()
@@ -318,6 +327,7 @@ class MainWindow(QMainWindow):
         self._stream_delegate.chat_clicked.connect(self._on_open_chat)
         self._stream_delegate.browser_clicked.connect(self._on_open_browser)
         self._stream_delegate.room_status_requested.connect(self._check_room_status_async)
+        self._stream_model.selection_changed.connect(self._update_selection_count)
 
         # Create virtualized list view
         self.stream_list = QListView()
@@ -387,6 +397,8 @@ class MainWindow(QMainWindow):
         self.setStatusBar(self.status_bar)
 
         self.status_label = QLabel("Ready")
+        # Status messages carry channel names and server error strings
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_bar.addWidget(self.status_label, 1)
 
         self.live_count_label = QLabel("")
@@ -616,6 +628,10 @@ class MainWindow(QMainWindow):
             self._stream_delegate.invalidate_size_cache()
         # Apply theme
         self._apply_theme()
+        # The tray menu mirrors the notifications setting
+        tray_icon = getattr(self.app, "tray_icon", None)
+        if tray_icon:
+            tray_icon.update_notifications_state()
         # Apply always-on-top (deferred so the window is fully mapped first)
         if self.app.settings.window.always_on_top:
             QTimer.singleShot(100, lambda: apply_always_on_top([self], True))
@@ -677,8 +693,11 @@ class MainWindow(QMainWindow):
             return
 
         channels = monitor.channels
+        if self._stream_model:
+            self._stream_model.prune_selection(ch.unique_key for ch in channels)
         if not channels:
             self.stack.setCurrentIndex(1)  # Empty
+            self._update_live_count()
             return
 
         # Get filtered and sorted livestreams
@@ -711,6 +730,7 @@ class MainWindow(QMainWindow):
             else:
                 self.all_offline_label.setText("No channels to show")
             self.stack.setCurrentIndex(2)  # All offline
+            self._update_live_count()
             return
 
         # Show list
@@ -870,6 +890,9 @@ class MainWindow(QMainWindow):
             return
 
         total = len(monitor.channels)
+        if not total:
+            self.live_count_label.setText("")
+            return
         live = len([ls for ls in monitor.livestreams if ls.live])
         self.live_count_label.setText(f"{live} live / {total} total")
 
@@ -984,18 +1007,28 @@ class MainWindow(QMainWindow):
 
     def _apply_theme(self) -> None:
         """Apply the current theme to all windows."""
-        app_stylesheet = get_app_stylesheet()
+        from ..core.theme_data import theme_colors_to_dict
 
-        # Skip if nothing changed — setStyleSheet() is expensive (~1-2s)
-        if self.app.styleSheet() == app_stylesheet:
+        app_stylesheet = get_app_stylesheet()
+        theme = get_theme()
+        colors = theme_colors_to_dict(theme)
+
+        # Skip if nothing changed — setStyleSheet() is expensive (~1-2s).
+        # "Nothing changed" has to be judged by what this window last applied,
+        # not by the app stylesheet alone: Application.initialize() and the
+        # theme editor both set the app stylesheet themselves before calling
+        # here, and returning on that match left the window, the stream list
+        # and the icons on the previous theme.
+        app_stylesheet_current = self.app.styleSheet() == app_stylesheet
+        if app_stylesheet_current and colors == self._applied_theme:
             return
 
         # Disable updates during theme change to prevent cascading repaints
         self.setUpdatesEnabled(False)
         try:
-            theme = get_theme()
             # Apply global app stylesheet (affects all dialogs)
-            self.app.setStyleSheet(app_stylesheet)
+            if not app_stylesheet_current:
+                self.app.setStyleSheet(app_stylesheet)
             # Apply comprehensive stylesheet to main window
             self.setStyleSheet(f"""
                 QMainWindow {{
@@ -1097,11 +1130,20 @@ class MainWindow(QMainWindow):
             self.app.setWindowIcon(create_app_icon(64))
             if getattr(self.app, "tray_icon", None):
                 self.app.tray_icon.refresh_icon()
+            self._applied_theme = colors
         finally:
             self.setUpdatesEnabled(True)
 
     def _on_item_double_clicked(self, index: QModelIndex) -> None:
         """Handle double-click on list item."""
+        # The view reports a double-click anywhere on the row. One that lands
+        # on a row button (the favourite star clicked twice, say) or happens
+        # while ticking rows in selection mode is not a request to play.
+        if self._stream_model and self._stream_model.is_selection_mode():
+            return
+        pos = self._last_double_click_pos
+        if pos is not None and self._is_over_button(index.row(), pos):
+            return
         livestream = index.data(StreamRole)
         if livestream:
             self._on_play_stream(livestream)
@@ -1118,6 +1160,11 @@ class MainWindow(QMainWindow):
 
         self.set_status(f"Launching {livestream.channel.display_name}...")
 
+        # The hover preview only goes away when the mouse moves; without this
+        # it keeps playing (with sound, if enabled) next to the real player.
+        if self._preview_controller:
+            self._preview_controller.dismiss()
+
         # Launch in background
         def launch() -> None:
             try:
@@ -1133,12 +1180,7 @@ class MainWindow(QMainWindow):
                 process = streamlink.launch(livestream)
                 if process:
                     self._stream_launched.emit(livestream.channel.display_name)
-                if process and process.stdout and self.app.settings.streamlink.show_console:
-                    self._console_requested.emit(
-                        livestream.stream_key,
-                        livestream.channel.display_name,
-                        process,
-                    )
+                    self.attach_console(livestream, process)
                 # Open browser chat if auto-open enabled and in browser mode
                 if (
                     self.app.settings.chat.auto_open
@@ -1168,26 +1210,50 @@ class MainWindow(QMainWindow):
         self.refresh_stream_list()
         self.set_status(f"Playing {display_name}")
 
-    def _open_console_window(
-        self, channel_key: str, channel_name: str, process: subprocess.Popen[Any]
-    ) -> None:
+    def attach_console(self, livestream: Livestream, process: subprocess.Popen[Any]) -> None:
+        """Take over the output of a just-launched stream. Safe from any thread.
+
+        With the console enabled the launcher pipes the process's output to
+        us, and somebody has to keep reading that pipe: once it fills up,
+        streamlink blocks on write and playback stalls. Reading therefore
+        starts here, at once and on its own thread, whatever happens to the
+        console window that shows it.
+        """
+        if process.stdout is None:
+            return
+        from .streamlink_console import ProcessOutputReader
+
+        reader = ProcessOutputReader(process)
+        reader.start()
+        self._console_requested.emit(livestream.stream_key, livestream.channel.display_name, reader)
+
+    def _open_console_window(self, stream_key: str, channel_name: str, reader: Any) -> None:
         """Open a console window for streamlink output (called via signal on main thread)."""
         from .streamlink_console import StreamlinkConsoleWindow
 
-        if channel_key in self._console_windows:
-            self._console_windows[channel_key].close()
+        previous = self._console_windows.pop(stream_key, None)
+        if previous is not None:
+            previous.close()
         auto_close = self.app.settings.streamlink.auto_close_console
-        console = StreamlinkConsoleWindow(channel_name, process, auto_close=auto_close)
-        self._console_windows[channel_key] = console
-        console.destroyed.connect(lambda _key=channel_key: self._console_windows.pop(_key, None))
+        console = StreamlinkConsoleWindow(channel_name, reader, auto_close=auto_close)
+        self._console_windows[stream_key] = console
+        console.closed.connect(self._on_console_closed)
         console.show()
 
-    def _on_stop_stream(self, channel_key: str) -> None:
+    def _on_console_closed(self, console: Any) -> None:
+        """Forget and free a console window once it has been closed."""
+        for key, window in list(self._console_windows.items()):
+            if window is console:
+                del self._console_windows[key]
+        console.deleteLater()
+
+    def _on_stop_stream(self, stream_key: str) -> None:
         """Handle stopping a stream."""
         if self.app.streamlink:
-            self.app.streamlink.stop_stream(channel_key)
-            if channel_key in self._console_windows:
-                self._console_windows.pop(channel_key).close()
+            self.app.streamlink.stop_stream(stream_key)
+            console = self._console_windows.pop(stream_key, None)
+            if console is not None:
+                console.close()
             self.refresh_stream_list()
             self.set_status("Playback stopped")
 
@@ -1239,8 +1305,8 @@ class MainWindow(QMainWindow):
                 break
 
         if channel:
+            # set_favorite schedules its own (debounced) save
             monitor.set_favorite(channel, not channel.favorite)
-            self.app.save_channels()
             self.refresh_stream_list()
 
     def _on_toggle_auto_launch(self, channel_key: str) -> None:
@@ -1251,8 +1317,8 @@ class MainWindow(QMainWindow):
 
         for ch in monitor.channels:
             if ch.unique_key == channel_key:
+                # set_auto_launch schedules its own (debounced) save
                 monitor.set_auto_launch(ch, not ch.auto_launch)
-                self.app.save_channels()
                 self.refresh_stream_list()
                 break
 
@@ -1328,6 +1394,7 @@ class MainWindow(QMainWindow):
         """Toggle selection mode."""
         if self._stream_model:
             is_selection = self._stream_model.is_selection_mode()
+            self._selection_anchor_key = None
             self._stream_model.set_selection_mode(not is_selection)
             self.select_btn.setChecked(not is_selection)
             self.selection_bar.setVisible(not is_selection)
@@ -1335,6 +1402,7 @@ class MainWindow(QMainWindow):
 
     def _exit_selection_mode(self) -> None:
         """Exit selection mode."""
+        self._selection_anchor_key = None
         if self._stream_model:
             self._stream_model.set_selection_mode(False)
         self.select_btn.setChecked(False)
@@ -1366,21 +1434,21 @@ class MainWindow(QMainWindow):
         """Select all visible rows."""
         if self._stream_model:
             self._stream_model.select_all()
-        self._update_selection_count()
 
     def _deselect_all(self) -> None:
         """Deselect all rows."""
         if self._stream_model:
             self._stream_model.deselect_all()
-        self._update_selection_count()
 
     def _update_selection_count(self) -> None:
-        """Update the selection count label."""
+        """Update the selection count label (follows the model's selection)."""
         count = self._stream_model.get_selection_count() if self._stream_model else 0
         self.selection_count_label.setText(f"{count} selected")
 
     def _delete_selected(self) -> None:
         """Move selected channels to trash."""
+        # Channel keys, which is what the trash works on. A row's stream_key
+        # is a different thing for a live YouTube stream.
         selected_keys = self._stream_model.get_selected_keys() if self._stream_model else []
         if not selected_keys:
             return
@@ -1642,6 +1710,32 @@ class MainWindow(QMainWindow):
             # Save window geometry before quitting
             self._save_window_geometry()
             event.accept()
+            # Quit for real. Qt only quits by itself once the last window is
+            # gone, and chat pop-outs are independent top-level windows: with
+            # one still open the process, the tray icon and the refresh timer
+            # all carried on behind a main window that had already torn the
+            # chat connections down.
+            self._close_other_windows()
+            self.app.exit(0)
+
+    def _close_other_windows(self) -> None:
+        """Close every other window of ours that is still on screen."""
+        for widget in QApplication.topLevelWidgets():
+            if widget is not self and widget.isVisible():
+                widget.close()
+
+    def _restore_position_with_qt(self, x: int, y: int) -> None:
+        """Move to a saved position, if it is still on a connected screen.
+
+        Only for sessions without KWin placement (Windows, X11, other
+        desktops), where move() works and pos() is real. Both are frame
+        positions, so what is saved from pos() round-trips through move();
+        nothing here touches KWin's frame rect or the window size.
+        """
+        for screen in QGuiApplication.screens():
+            if screen.availableGeometry().contains(x + 50, y + 50):
+                self.move(x, y)
+                return
 
     def _save_window_geometry(self) -> None:
         """Save current window position and size to settings.
@@ -1649,13 +1743,20 @@ class MainWindow(QMainWindow):
         Size comes from Qt, which is accurate everywhere. Position comes from
         KWin where available, because Wayland reports (0, 0) to self.pos().
         """
-        self.app.settings.window.width = self.width()
-        self.app.settings.window.height = self.height()
+        window = self.app.settings.window
+        # A maximized or full-screen window reports the screen's size and
+        # corner, and a minimized one can report a parking position far off
+        # screen (Windows). Keep the last normal geometry in those states.
+        normal_size = not (self.isMaximized() or self.isFullScreen())
+        if normal_size:
+            window.width = self.width()
+            window.height = self.height()
         position = self.app.placement.position(PLACEMENT_ROLE_MAIN)
-        if position is None:
+        if position is None and normal_size and not self.isMinimized():
             pos = self.pos()
             position = (pos.x(), pos.y())
-        self.app.settings.window.x, self.app.settings.window.y = position
+        if position is not None:
+            window.x, window.y = position
         self.app.save_settings()
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
@@ -1692,6 +1793,11 @@ class MainWindow(QMainWindow):
                         self._show_stream_context_menu(me.globalPosition().toPoint(), livestream)
                         return True
 
+        # Remember where a double-click landed: the view's doubleClicked
+        # signal only says which row, not whether a row button was hit.
+        if event.type() == QEvent.Type.MouseButtonDblClick:
+            self._last_double_click_pos = cast(QMouseEvent, event).position().toPoint()
+
         # Selection mode: shift+click for range, track anchor on normal click
         if (
             event.type() == QEvent.Type.MouseButtonRelease
@@ -1703,13 +1809,19 @@ class MainWindow(QMainWindow):
                 index = self.stream_list.indexAt(me.pos())
                 if index.isValid():
                     has_shift = bool(me.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-                    if has_shift and self._last_clicked_index is not None:
-                        self._stream_model.select_range(self._last_clicked_index.row(), index.row())
-                        self._update_selection_count()
+                    # Where the anchor row is now; None if it is no longer listed
+                    anchor_row = (
+                        self._stream_model.row_for_stream_key(self._selection_anchor_key)
+                        if self._selection_anchor_key is not None
+                        else None
+                    )
+                    if has_shift and anchor_row is not None:
+                        self._stream_model.select_range(anchor_row, index.row())
                         return True
                     else:
                         # Track anchor for next shift+click
-                        self._last_clicked_index = index
+                        clicked = self._stream_model.get_stream_at(index)
+                        self._selection_anchor_key = clicked.stream_key if clicked else None
 
         # Video preview on hover over live channels (suppress when over buttons)
         if event.type() == QEvent.Type.MouseMove:
