@@ -13,7 +13,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import SIGNAL, QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from .. import __version__
@@ -108,9 +108,38 @@ class MainThreadWatchdog(QObject):
         self._stop_event.set()
 
 
+# gc.disable() is process-wide, so workers that overlap have to share it: the
+# first one to finish must not switch collection back on under the others.
+_gc_pause_lock = threading.Lock()
+_gc_pause_depth = 0
+_gc_resume_when_idle = False
+
+
+def _pause_gc() -> None:
+    """Keep the garbage collector off until the matching `_resume_gc`."""
+    global _gc_pause_depth, _gc_resume_when_idle
+    with _gc_pause_lock:
+        if _gc_pause_depth == 0:
+            _gc_resume_when_idle = gc.isenabled()
+            gc.disable()
+        _gc_pause_depth += 1
+
+
+def _resume_gc() -> None:
+    """Undo one `_pause_gc`; collection resumes when the last one is undone."""
+    global _gc_pause_depth
+    with _gc_pause_lock:
+        _gc_pause_depth -= 1
+        if _gc_pause_depth == 0 and _gc_resume_when_idle:
+            gc.enable()
+
+
 class AsyncWorker(QThread):
     """Worker thread for running async operations."""
 
+    # Note: this replaces QThread's own finished() signal on the class. It is
+    # emitted from inside run(), while the thread is still alive. To learn
+    # that the thread itself has ended, use `on_thread_finished`.
     finished = Signal(object)
     error = Signal(str)
     progress = Signal(str, str)  # message, detail
@@ -125,6 +154,24 @@ class AsyncWorker(QThread):
         self.coro_func = coro_func
         self.monitor = monitor
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread_finished_callbacks: list[Callable[[AsyncWorker], None]] = []
+        # QThread.finished, addressed by signature because the attribute of
+        # that name is the result signal above.
+        QObject.connect(self, SIGNAL("finished()"), self._on_thread_finished)
+
+    def on_thread_finished(self, callback: Callable[[AsyncWorker], None]) -> None:
+        """Call ``callback(worker)`` on the owning thread once run() has returned.
+
+        This fires whether the operation succeeded or failed, and only then is
+        it safe to let go of the worker: a QThread destroyed while it is still
+        running aborts the process.
+        """
+        self._thread_finished_callbacks.append(callback)
+
+    def _on_thread_finished(self) -> None:
+        callbacks, self._thread_finished_callbacks = self._thread_finished_callbacks, []
+        for callback in callbacks:
+            callback(self)
 
     def stop(self) -> None:
         """Request the worker to stop by interrupting its event loop."""
@@ -137,7 +184,7 @@ class AsyncWorker(QThread):
         # Disable GC on this thread to prevent it from finalizing PySide6
         # objects while the main thread is inside Qt C++ code (no GIL held).
         # Without this, GC can destroy a widget's C++ backing mid-call → SIGSEGV.
-        gc.disable()
+        _pause_gc()
         loop = asyncio.new_event_loop()
         self._loop = loop
         asyncio.set_event_loop(loop)
@@ -161,7 +208,7 @@ class AsyncWorker(QThread):
             if self.monitor:
                 self.monitor.reset_all_sessions()
             loop.close()
-            gc.enable()
+            _resume_gc()
 
 
 class NotificationBridge(QObject):
@@ -224,6 +271,8 @@ class Application(QApplication):
     open_stream_requested = Signal(object)  # Livestream - for notification Watch button
     turbo_auth_failed = Signal(object)  # Livestream - streamlink turbo auth rejected
     streamlink_bad_args = Signal(str)  # Unrecognized streamlink arguments
+    # Result of the background browser-cookie lookup ("" = nothing found)
+    _twitch_browser_token_found = Signal(str)
 
     def __init__(self, argv: list[str] | None = None) -> None:
         super().__init__(argv or sys.argv)
@@ -269,6 +318,11 @@ class Application(QApplication):
 
         # Prevent concurrent refreshes (causes aiohttp timeout errors)
         self._refresh_in_progress = False
+        # Callbacks of manual refreshes asked for while one was running. Not
+        # None means one follow-up refresh is owed, which serves them all.
+        self._queued_refresh: list[Callable[[], None]] | None = None
+
+        self._twitch_token_lookup_running = False
 
         # Main thread watchdog for debugging lockups
         self._watchdog: MainThreadWatchdog | None = None
@@ -317,13 +371,8 @@ class Application(QApplication):
         # Initialize core services
         self.monitor = StreamMonitor(self.settings)
         # Extract browser auth-token if logged in but missing it
-        if self.settings.twitch.access_token and not self.settings.twitch.browser_auth_token:
-            from .youtube_login import extract_twitch_auth_token
-
-            token = extract_twitch_auth_token()
-            if token:
-                self.settings.twitch.browser_auth_token = token
-                self.save_settings()
+        self._twitch_browser_token_found.connect(self._on_twitch_browser_token_found)
+        self.refresh_twitch_browser_token()
 
         self.streamlink = StreamlinkLauncher(
             self.settings.streamlink,
@@ -394,6 +443,53 @@ class Application(QApplication):
             logger.warning(f"Custom theme '{slug}' not found, falling back to dark")
             self.settings.theme_mode = ThemeMode.DARK
 
+    def refresh_twitch_browser_token(self) -> None:
+        """Look for the Twitch session cookie in the user's browsers, in the background.
+
+        The cookie is only used to pass Twitch Turbo/subscriber status to
+        streamlink, so nothing is read unless that option is on. The lookup
+        decrypts whole browser cookie stores, can raise a keyring unlock
+        prompt and (in Flatpak) runs a host command with a 15 s timeout, so
+        it must never run on the GUI thread; it used to run there on every
+        launch. The launcher asks for the token at launch time, so a late
+        result is picked up by the next stream that is played.
+        """
+        if not self.settings.streamlink.twitch_turbo:
+            return
+        if not self.settings.twitch.access_token or self.settings.twitch.browser_auth_token:
+            return
+        if self._twitch_token_lookup_running:
+            return
+        # Imported here, on the GUI thread: the module pulls in QtWidgets.
+        from .youtube_login import extract_twitch_auth_token
+
+        self._twitch_token_lookup_running = True
+        threading.Thread(
+            target=self._find_twitch_browser_token,
+            args=(extract_twitch_auth_token,),
+            daemon=True,
+            name="twitch-cookie-lookup",
+        ).start()
+
+    def _find_twitch_browser_token(self, extract: Callable[[], str | None]) -> None:
+        """Worker-thread half of `refresh_twitch_browser_token`."""
+        token: str | None = None
+        try:
+            token = extract()
+        except Exception:
+            logger.debug("Twitch browser cookie lookup failed", exc_info=True)
+        try:
+            self._twitch_browser_token_found.emit(token or "")
+        except RuntimeError:
+            pass  # The application object is gone; we are shutting down
+
+    def _on_twitch_browser_token_found(self, token: str) -> None:
+        """Store the looked-up token (GUI thread)."""
+        self._twitch_token_lookup_running = False
+        if token and not self.settings.twitch.browser_auth_token:
+            self.settings.twitch.browser_auth_token = token
+            self.save_settings()
+
     def start_async_init(
         self,
         on_channels_loaded: Callable[[int], None] | None = None,
@@ -418,20 +514,52 @@ class Application(QApplication):
             elif on_init_complete:
                 on_init_complete()
 
+        def on_load_failed(error_msg: str) -> None:
+            # Carry on with whatever was loaded. With no handler here the
+            # window stayed on "Loading channels..." for good and the refresh
+            # timer never started.
+            message = f"Could not load channels: {error_msg}"
+            channel_count = len(monitor.channels)
+            if on_channels_loaded:
+                on_channels_loaded(channel_count)
+
+            def finish() -> None:
+                if on_init_complete:
+                    on_init_complete()
+                self.refresh_error.emit(message)
+
+            if channel_count > 0:
+                self._start_refresh(on_complete=finish)
+            else:
+                finish()
+
         worker = AsyncWorker(init, monitor, parent=self)
         worker.finished.connect(on_loaded)
-        worker.finished.connect(lambda: self._cleanup_worker(worker))
-        self._active_workers.append(worker)
+        worker.error.connect(on_load_failed)
+        self._track_worker(worker)
         worker.start()
 
     def _start_refresh(
         self,
         on_complete: Callable[[], None] | None = None,
         on_progress: Callable[[str, str], None] | None = None,
+        queue_if_busy: bool = False,
     ) -> None:
-        """Start a refresh operation."""
+        """Start a refresh operation.
+
+        While one is already running, a request is dropped (its ``on_complete``
+        is called at once) unless ``queue_if_busy`` is set, in which case one
+        more refresh runs when the current one ends.
+        """
         # Prevent concurrent refreshes (causes aiohttp timeout errors)
         if self._refresh_in_progress:
+            if queue_if_busy:
+                logger.info("Refresh already in progress, queueing another")
+                if self._queued_refresh is None:
+                    self._queued_refresh = []
+                if on_complete:
+                    self._queued_refresh.append(on_complete)
+                return
             logger.info("Refresh already in progress, ignoring request")
             if on_complete:
                 on_complete()
@@ -456,35 +584,59 @@ class Application(QApplication):
             # Push updated livestream data to chat window (viewer count, uptime, etc.)
             if self._chat_window and monitor:
                 self._chat_window.update_livestreams(monitor.livestreams)
-            # Emit error signal if there were any errors
+            error_msg = ""
             if result and isinstance(result, dict):
                 errors = result.get("errors", [])
                 if errors:
                     # Show unique errors only
                     unique_errors = list(set(errors))[:3]  # Limit to 3 unique errors
                     error_msg = "; ".join(unique_errors)
-                    self.refresh_error.emit(error_msg)
-            if on_complete:
-                on_complete()
+            done(error_msg)
 
         def on_error(error_msg: str) -> None:
             self._refresh_in_progress = False
-            self.refresh_error.emit(f"Refresh failed: {error_msg}")
+            done(f"Refresh failed: {error_msg}")
+
+        def done(error_msg: str) -> None:
+            # The caller's callback goes first. It is what puts "Ready" in the
+            # status bar; reported before it, the error was overwritten the
+            # moment it appeared and a failed manual refresh looked fine.
             if on_complete:
                 on_complete()
+            if error_msg:
+                self.refresh_error.emit(error_msg)
+            self._start_queued_refresh()
 
         worker = AsyncWorker(refresh, monitor, parent=self)
         worker.finished.connect(on_finished)
         worker.error.connect(on_error)
-        worker.finished.connect(lambda: self._cleanup_worker(worker))
         if on_progress:
             worker.progress.connect(on_progress)
-        self._active_workers.append(worker)
+        self._track_worker(worker)
         worker.start()
 
-    def refresh(self, on_complete: Callable[[], None] | None = None) -> None:
-        """Trigger a manual refresh."""
+    def _start_queued_refresh(self) -> None:
+        """Run the follow-up refresh asked for while the last one was running."""
+        queued = self._queued_refresh
+        if queued is None:
+            return
+        self._queued_refresh = None
+
+        def on_complete() -> None:
+            for callback in queued:
+                callback()
+
         self._start_refresh(on_complete=on_complete)
+
+    def refresh(self, on_complete: Callable[[], None] | None = None) -> None:
+        """Trigger a manual refresh.
+
+        If a refresh is already running, another one follows it: the running
+        one may have started before the channels the user just imported or
+        restored existed, and answering "Ready" straight away left those
+        unchecked until the next timed refresh.
+        """
+        self._start_refresh(on_complete=on_complete, queue_if_busy=True)
 
     def start_refresh_timer(self) -> None:
         """Start the automatic refresh timer."""
@@ -521,7 +673,7 @@ class Application(QApplication):
         ):
             if not self.streamlink.is_playing(livestream.stream_key):
                 logger.info("Auto-launching %s", livestream.display_name)
-                self.streamlink.launch(livestream)
+                self._launch_stream(livestream)
                 self.open_stream_requested.emit(livestream)
 
         # Emit signal for UI update
@@ -536,7 +688,7 @@ class Application(QApplication):
         """
         # Launch stream immediately (thread-safe - just spawns subprocess)
         if self.streamlink:
-            self.streamlink.launch(livestream)
+            self._launch_stream(livestream)
 
             # Auto-open chat if enabled (browser mode only - built-in handled on main thread)
             if self.settings.chat.auto_open and self.settings.chat.enabled:
@@ -550,6 +702,27 @@ class Application(QApplication):
 
         # Schedule UI updates via signal (can be delayed, that's fine)
         self.open_stream_requested.emit(livestream)
+
+    def _launch_stream(self, livestream: Livestream) -> None:
+        """Launch a stream and make sure its output gets read. Any thread.
+
+        With the console enabled the launcher pipes the process's output back
+        to us. Launches that did not come from the main window (auto-play,
+        a notification's Watch button, the Turbo retry) left that pipe with
+        no reader; once it filled, streamlink blocked and playback stalled.
+        """
+        if not self.streamlink:
+            return
+        process = self.streamlink.launch(livestream)
+        if process is None or process.stdout is None:
+            return
+        window = self.main_window
+        if window is not None:
+            window.attach_console(livestream, process)
+        else:
+            from .streamlink_console import ProcessOutputReader
+
+            ProcessOutputReader(process).start()
 
     def _on_notification_open_stream_ui(self, livestream: Livestream) -> None:
         """Handle UI updates after stream launched from notification."""
@@ -573,6 +746,8 @@ class Application(QApplication):
         msg = QMessageBox(self.main_window)
         msg.setIcon(QMessageBox.Icon.Warning)
         msg.setWindowTitle("Streamlink Authentication Failed")
+        # The channel's display name is not ours to trust as markup
+        msg.setTextFormat(Qt.TextFormat.PlainText)
         msg.setText(
             f"Streamlink exited immediately for {livestream.channel.display_name}.\n\n"
             "This is likely because the Twitch OAuth token was rejected by streamlink. "
@@ -585,8 +760,7 @@ class Application(QApplication):
         if msg.clickedButton() == disable_btn:
             self.settings.streamlink.twitch_turbo = False
             self.save_settings()
-            if self.streamlink:
-                self.streamlink.launch(livestream)
+            self._launch_stream(livestream)
             if self.main_window:
                 self.main_window.refresh_stream_list()
 
@@ -624,10 +798,22 @@ class Application(QApplication):
                 else:
                     self.main_window.set_status("Playing Streams")
 
+    def _track_worker(self, worker: AsyncWorker) -> None:
+        """Hold on to a worker until its thread has ended, then free it."""
+        self._active_workers.append(worker)
+        worker.on_thread_finished(self._cleanup_worker)
+
     def _cleanup_worker(self, worker: AsyncWorker) -> None:
-        """Remove worker from active list."""
+        """Forget and delete a worker whose thread has ended.
+
+        Runs for failed workers too. A worker stays listed until its thread
+        is really over, so that `cleanup` waits for it on quit; and it is
+        deleted here, or one finished QThread would pile up under the
+        application for every refresh and every save.
+        """
         if worker in self._active_workers:
             self._active_workers.remove(worker)
+        worker.deleteLater()
 
     def _ensure_chat_window(self) -> Any:
         """Ensure the ChatWindow exists (lazy-init)."""
@@ -747,9 +933,11 @@ class Application(QApplication):
         async def do_save() -> None:
             await monitor.save_channels()
 
-        worker = AsyncWorker(do_save, monitor, parent=self)
-        worker.finished.connect(lambda: self._cleanup_worker(worker))
-        self._active_workers.append(worker)
+        # No monitor for this worker: a save makes no HTTP calls, and handing
+        # the monitor over makes the worker reset and close the API clients'
+        # sessions, including those a refresh on another thread is using.
+        worker = AsyncWorker(do_save, parent=self)
+        self._track_worker(worker)
         worker.start()
 
     def show_notification_log(self) -> None:

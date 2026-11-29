@@ -1,0 +1,432 @@
+"""Tests for the application shell's background work.
+
+`Application` is a QApplication subclass and only one of those can exist, so
+these tests run its methods against a small QObject carrying just the state
+they use. The methods themselves are the real ones.
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import asyncio
+import gc
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Signal
+from PySide6.QtWidgets import QApplication
+
+from livestream_list.core.settings import Settings
+from livestream_list.gui import app as app_module
+from livestream_list.gui.app import Application, AsyncWorker
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QCoreApplication.instance()
+    if app is not None and not isinstance(app, QApplication):
+        app.shutdown()
+        app = None
+    return app or QApplication([])
+
+
+def pump_until(condition, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition never became true"
+        QCoreApplication.processEvents()
+        time.sleep(0.005)
+    flush()
+
+
+def flush() -> None:
+    """Deliver queued signals and run deferred deletes."""
+    for _ in range(3):
+        QCoreApplication.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+class FakeMonitor:
+    def __init__(self) -> None:
+        self.channels: list[object] = []
+        self.livestreams: list[object] = []
+        self.refreshes = 0
+        self.refresh_seconds = 0.0
+        self.refresh_error: Exception | None = None
+        self.load_error: Exception | None = None
+        self.saves = 0
+        self.session_resets = 0
+        self.session_closes = 0
+
+    async def refresh(self) -> None:
+        self.refreshes += 1
+        await asyncio.sleep(self.refresh_seconds)
+        if self.refresh_error:
+            raise self.refresh_error
+
+    async def load_channels(self) -> None:
+        if self.load_error:
+            raise self.load_error
+
+    async def save_channels(self) -> None:
+        self.saves += 1
+
+    def reset_all_sessions(self) -> None:
+        self.session_resets += 1
+
+    async def close_all_sessions(self) -> None:
+        self.session_closes += 1
+
+
+class Shell(QObject):
+    """The slice of Application these methods touch."""
+
+    refresh_complete = Signal()
+    refresh_error = Signal(str)
+    _twitch_browser_token_found = Signal(str)
+
+    start_async_init = Application.start_async_init
+    refresh = Application.refresh
+    save_channels = Application.save_channels
+    refresh_twitch_browser_token = Application.refresh_twitch_browser_token
+    _start_refresh = Application._start_refresh
+    _start_queued_refresh = Application._start_queued_refresh
+    _track_worker = Application._track_worker
+    _cleanup_worker = Application._cleanup_worker
+    _find_twitch_browser_token = Application._find_twitch_browser_token
+    _on_twitch_browser_token_found = Application._on_twitch_browser_token_found
+    _launch_stream = Application._launch_stream
+
+    def __init__(self, monitor: FakeMonitor) -> None:
+        super().__init__()
+        self.monitor = monitor
+        self.settings = Settings()
+        self.streamlink = None
+        self.main_window = None
+        self._chat_window = None
+        self._active_workers: list[AsyncWorker] = []
+        self._refresh_in_progress = False
+        self._queued_refresh = None
+        self._twitch_token_lookup_running = False
+        self.settings_saves = 0
+        self.events: list[str] = []
+        self.refresh_error.connect(lambda message: self.events.append(f"error: {message}"))
+        self._twitch_browser_token_found.connect(self._on_twitch_browser_token_found)
+
+    def save_settings(self) -> None:
+        self.settings_saves += 1
+
+    def worker_children(self) -> list[QObject]:
+        return [child for child in self.children() if isinstance(child, AsyncWorker)]
+
+
+@pytest.fixture
+def shell(qapp):
+    return Shell(FakeMonitor())
+
+
+# --- garbage collector guard -----------------------------------------------------
+
+
+def test_gc_stays_off_until_the_last_overlapping_pause_ends():
+    # gc.disable() is process-wide. With two workers running, the first one
+    # to finish called gc.enable() and took the protection away from the
+    # other, which the guard exists to prevent a crash in.
+    assert gc.isenabled()
+    app_module._pause_gc()
+    app_module._pause_gc()
+    try:
+        app_module._resume_gc()
+        assert not gc.isenabled()
+    finally:
+        app_module._resume_gc()
+    assert gc.isenabled()
+
+
+def test_gc_guard_leaves_collection_off_if_it_was_off_before():
+    gc.disable()
+    try:
+        app_module._pause_gc()
+        app_module._resume_gc()
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+
+def test_short_worker_finishing_does_not_reenable_gc_under_a_running_one(qapp):
+    seen: list[bool] = []
+    release = threading.Event()
+
+    async def long_running() -> None:
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        seen.append(gc.isenabled())
+
+    async def short() -> None:
+        return None
+
+    parent = QObject()
+    slow = AsyncWorker(long_running, parent=parent)
+    quick = AsyncWorker(short, parent=parent)
+    slow.start()
+    quick.start()
+    assert quick.wait(5000)
+    release.set()
+    assert slow.wait(5000)
+    flush()
+
+    assert seen == [False]
+    assert gc.isenabled()
+
+
+# --- worker lifetime -----------------------------------------------------------------
+
+
+def test_finished_workers_are_released(shell):
+    # One finished QThread used to pile up under the application for every
+    # refresh and every save, for the life of the process.
+    shell.save_channels()
+    shell.refresh()
+    pump_until(lambda: not shell._active_workers)
+
+    assert shell.monitor.saves == 1
+    assert shell.monitor.refreshes == 1
+    assert shell.worker_children() == []
+
+
+def test_failed_worker_is_released_too(shell):
+    shell.monitor.refresh_error = RuntimeError("boom")
+
+    shell.refresh()
+    pump_until(lambda: not shell._active_workers)
+
+    assert shell.worker_children() == []
+    assert shell._refresh_in_progress is False
+
+
+def test_worker_stays_tracked_until_its_thread_has_ended(shell):
+    # cleanup() on quit waits for the workers it knows about. A worker that
+    # dropped off the list when its result arrived, while its thread was
+    # still closing sessions, could be destroyed mid-run.
+    tracked_at_result: list[bool] = []
+    shell.refresh_complete.connect(lambda: tracked_at_result.append(bool(shell._active_workers)))
+
+    shell.refresh()
+    pump_until(lambda: not shell._active_workers)
+
+    assert tracked_at_result == [True]
+
+
+def test_saving_channels_does_not_touch_the_api_sessions(shell):
+    # A save makes no HTTP calls. Given the monitor, its worker reset and
+    # closed every API client's session, including the ones a refresh on
+    # another thread was in the middle of using.
+    shell.save_channels()
+    pump_until(lambda: not shell._active_workers)
+
+    assert shell.monitor.saves == 1
+    assert shell.monitor.session_resets == 0
+    assert shell.monitor.session_closes == 0
+
+
+# --- refresh outcome --------------------------------------------------------------------
+
+
+def test_refresh_error_is_reported_after_the_callers_callback(shell):
+    # The window's callback sets the status bar to "Ready". Called after the
+    # error was reported, it wiped the warning the moment it appeared.
+    shell.monitor.livestreams = [
+        SimpleNamespace(
+            error_message="rate limited",
+            channel=SimpleNamespace(platform=SimpleNamespace(value="kick")),
+        )
+    ]
+
+    shell.refresh(on_complete=lambda: shell.events.append("ready"))
+    pump_until(lambda: not shell._active_workers)
+
+    assert shell.events == ["ready", "error: kick: rate limited"]
+
+
+def test_failed_refresh_is_reported_after_the_callers_callback(shell):
+    shell.monitor.refresh_error = RuntimeError("no network")
+
+    shell.refresh(on_complete=lambda: shell.events.append("ready"))
+    pump_until(lambda: not shell._active_workers)
+
+    assert shell.events == ["ready", "error: Refresh failed: no network"]
+
+
+def test_manual_refresh_during_a_refresh_runs_one_more_afterwards(shell):
+    # It used to answer "Ready" at once and do nothing, so channels imported
+    # or restored during a refresh waited for the next timer tick.
+    shell.monitor.refresh_seconds = 0.15
+
+    shell.refresh(on_complete=lambda: shell.events.append("first"))
+    shell.refresh(on_complete=lambda: shell.events.append("second"))
+    shell.refresh(on_complete=lambda: shell.events.append("third"))
+    assert shell.events == []
+
+    pump_until(lambda: shell.monitor.refreshes == 2 and not shell._active_workers)
+
+    assert shell.events == ["first", "second", "third"]
+    assert shell.monitor.refreshes == 2
+
+
+def test_timed_refresh_during_a_refresh_is_still_dropped(shell):
+    shell.monitor.refresh_seconds = 0.1
+
+    shell.refresh()
+    shell._start_refresh()  # what the refresh timer does
+    pump_until(lambda: not shell._active_workers)
+    flush()
+
+    assert shell.monitor.refreshes == 1
+
+
+# --- startup ---------------------------------------------------------------------------------
+
+
+def test_failed_channel_load_still_finishes_startup(shell):
+    # With no error handler the window stayed on "Loading channels..."
+    # forever and the refresh timer never started.
+    shell.monitor.load_error = OSError("channels.json: permission denied")
+
+    shell.start_async_init(
+        on_channels_loaded=lambda count: shell.events.append(f"loaded {count}"),
+        on_init_complete=lambda: shell.events.append("init complete"),
+    )
+    pump_until(lambda: not shell._active_workers)
+
+    assert shell.events == [
+        "loaded 0",
+        "init complete",
+        "error: Could not load channels: channels.json: permission denied",
+    ]
+
+
+def test_successful_channel_load_reports_no_error(shell):
+    shell.start_async_init(
+        on_channels_loaded=lambda count: shell.events.append(f"loaded {count}"),
+        on_init_complete=lambda: shell.events.append("init complete"),
+    )
+    pump_until(lambda: not shell._active_workers)
+
+    assert shell.events == ["loaded 0", "init complete"]
+
+
+# --- Twitch browser cookie lookup ---------------------------------------------------------------
+
+
+@pytest.fixture
+def extractor(monkeypatch):
+    """Replace the real cookie extractor, which would read browser profiles."""
+    from livestream_list.gui import youtube_login
+
+    calls: list[bool] = []  # True when called off the main thread
+
+    def fake_extract() -> str:
+        calls.append(threading.current_thread() is not threading.main_thread())
+        return "browser-token"
+
+    monkeypatch.setattr(youtube_login, "extract_twitch_auth_token", fake_extract)
+    return calls
+
+
+def test_browser_cookies_are_not_read_when_turbo_is_off(shell, extractor):
+    shell.settings.streamlink.twitch_turbo = False
+    shell.settings.twitch.access_token = "oauth"
+
+    shell.refresh_twitch_browser_token()
+    flush()
+
+    assert extractor == []
+    assert shell._twitch_token_lookup_running is False
+
+
+def test_browser_cookies_are_not_read_without_a_twitch_login(shell, extractor):
+    shell.settings.streamlink.twitch_turbo = True
+    shell.settings.twitch.access_token = ""
+
+    shell.refresh_twitch_browser_token()
+    flush()
+
+    assert extractor == []
+
+
+def test_browser_cookies_are_not_read_again_once_a_token_is_stored(shell, extractor):
+    shell.settings.streamlink.twitch_turbo = True
+    shell.settings.twitch.access_token = "oauth"
+    shell.settings.twitch.browser_auth_token = "already-have-one"
+
+    shell.refresh_twitch_browser_token()
+    flush()
+
+    assert extractor == []
+
+
+def test_browser_cookie_lookup_runs_off_the_gui_thread_and_stores_the_token(shell, extractor):
+    # It decrypts whole browser cookie stores, can raise a keyring prompt and
+    # in Flatpak runs a host command with a 15 s timeout. It used to do all
+    # that on the GUI thread during every startup.
+    shell.settings.streamlink.twitch_turbo = True
+    shell.settings.twitch.access_token = "oauth"
+    shell.settings.twitch.browser_auth_token = ""
+
+    shell.refresh_twitch_browser_token()
+    pump_until(lambda: shell.settings.twitch.browser_auth_token)
+
+    assert extractor == [True]
+    assert shell.settings.twitch.browser_auth_token == "browser-token"
+    assert shell.settings_saves == 1
+    assert shell._twitch_token_lookup_running is False
+
+
+# --- launches that do not come from the main window -----------------------------------------------
+
+
+def test_launch_without_a_window_still_drains_the_console_pipe(shell):
+    # Auto-play and the notification Watch button launched with the console
+    # pipe attached and nobody reading it. This process writes far more than
+    # a pipe holds, so it only finishes if somebody reads.
+    code = "import sys\nfor i in range(20000): sys.stdout.write('x' * 60 + '\\n')"
+    process = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
+    shell.streamlink = SimpleNamespace(launch=lambda livestream: process)
+    try:
+        shell._launch_stream(SimpleNamespace(stream_key="twitch:x"))
+
+        assert process.wait(timeout=10) == 0
+    finally:
+        process.kill()
+
+
+def test_launch_hands_the_console_to_the_window_when_there_is_one(shell):
+    process = SimpleNamespace(stdout=object())
+    attached = []
+    shell.streamlink = SimpleNamespace(launch=lambda livestream: process)
+    shell.main_window = SimpleNamespace(attach_console=lambda ls, proc: attached.append(proc))
+    stream = SimpleNamespace(stream_key="twitch:x")
+
+    shell._launch_stream(stream)
+
+    assert attached == [process]
+
+
+def test_launch_without_a_console_pipe_attaches_nothing(shell):
+    process = SimpleNamespace(stdout=None)
+    attached = []
+    shell.streamlink = SimpleNamespace(launch=lambda livestream: process)
+    shell.main_window = SimpleNamespace(attach_console=lambda ls, proc: attached.append(proc))
+
+    shell._launch_stream(SimpleNamespace(stream_key="twitch:x"))
+
+    assert attached == []
