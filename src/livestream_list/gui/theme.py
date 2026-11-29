@@ -1,14 +1,22 @@
 """Theme management for light and dark mode support."""
 
+import atexit
+import logging
+import shutil
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtGui import QPalette
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QApplication
 
 from livestream_list.core.settings import ThemeMode
 
 if TYPE_CHECKING:
     from livestream_list.core.settings import Settings
+
+logger = logging.getLogger(__name__)
 
 
 class ThemeColors:
@@ -457,6 +465,127 @@ def contrasting_text_color(background: str) -> str:
     return "#000000" if on_black >= on_white else "#ffffff"
 
 
+def _opaque(color: str) -> str:
+    """``#aarrggbb`` without its alpha; other colors unchanged."""
+    return "#" + color[3:] if len(color) == 9 and color.startswith("#") else color
+
+
+# Smallest contrast a link may have against the backgrounds it sits on (WCAG AA).
+LINK_MIN_CONTRAST = 4.5
+
+
+def link_backgrounds(theme: ThemeColors) -> tuple[str, ...]:
+    """The plain backgrounds an unstyled link can sit on."""
+    return (theme.window_bg, theme.widget_bg, theme.input_bg, theme.popup_bg)
+
+
+def link_color(theme: ThemeColors) -> str:
+    """The color for links in ordinary labels and dialogs under ``theme``.
+
+    A plain ``<a>`` in a QLabel is drawn in the palette's Link color, which a
+    stylesheet cannot reach. Left alone it is the desktop's default blue:
+    2.1:1 on the dark theme's background, and anyone's guess under a desktop
+    color scheme that does not match the app theme.
+
+    Takes the first of the theme's own link-like colors that is readable on
+    every plain background a link can sit on, and falls back to the normal
+    text color (links are underlined, so they still read as links).
+    """
+    for candidate in (theme.chat_url, theme.status_info, theme.accent, theme.accent_hover):
+        try:
+            readable = all(
+                _contrast_ratio(_opaque(candidate), _opaque(bg)) >= LINK_MIN_CONTRAST
+                for bg in link_backgrounds(theme)
+            )
+        except (ValueError, IndexError):
+            continue  # not an #rrggbb color; a hand-edited theme can hold anything
+        if readable:
+            return _opaque(candidate)
+    return theme.text_primary
+
+
+def apply_theme_palette() -> None:
+    """Give the application palette the colors a stylesheet cannot set.
+
+    Call after the theme changes, next to setting the app stylesheet.
+    """
+    app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        return
+    color = QColor(link_color(get_theme()))
+    palette = app.palette()
+    if (
+        palette.color(QPalette.ColorRole.Link) == color
+        and palette.color(QPalette.ColorRole.LinkVisited) == color
+    ):
+        return  # setPalette() re-polishes every widget; skip it when nothing changes
+    palette.setColor(QPalette.ColorRole.Link, color)
+    # Same color for visited links: nothing here tracks what was visited, and
+    # the default visited purple is unreadable on dark backgrounds.
+    palette.setColor(QPalette.ColorRole.LinkVisited, color)
+    app.setPalette(palette)
+
+
+# Tick images for checked checkboxes, by color. A stylesheet that gives the
+# indicator a border and a background (needed to make an unchecked box visible
+# at all on dark themes) also takes over drawing it, and the only way to get a
+# tick back is an image file.
+_tick_dir: Path | None = None
+_tick_files: dict[str, str] = {}
+
+
+def _tick_image(color: str) -> str:
+    """Path of a tick drawn in ``color`` for use in a stylesheet, or "" on failure."""
+    global _tick_dir
+    if color in _tick_files:
+        return _tick_files[color]
+    path = ""
+    tick_color = QColor(color)
+    try:
+        if not tick_color.isValid():
+            raise ValueError(f"not a color: {color!r}")
+        if _tick_dir is None:
+            # A private, unpredictable directory: a fixed name under /tmp
+            # could be prepared by someone else on a shared machine.
+            _tick_dir = Path(tempfile.mkdtemp(prefix="livestream-list-qt-ui-"))
+            atexit.register(shutil.rmtree, _tick_dir, ignore_errors=True)
+        # Named after the parsed color, never the raw text: a theme file can
+        # hold anything, and this becomes part of a path.
+        base = _tick_dir / f"tick-{tick_color.name(QColor.NameFormat.HexArgb)[1:]}"
+        # Qt picks the @2x file by itself on a high-DPI screen.
+        for suffix, size in (("", 14), ("@2x", 28)):
+            image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(tick_color, size / 7)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawPolyline(
+                [
+                    QPointF(size * 0.22, size * 0.52),
+                    QPointF(size * 0.42, size * 0.72),
+                    QPointF(size * 0.78, size * 0.30),
+                ]
+            )
+            painter.end()
+            if not image.save(f"{base}{suffix}.png"):
+                raise OSError(f"could not write {base}{suffix}.png")
+        path = Path(f"{base}.png").as_posix()
+    except Exception:
+        # Without the image a checked box is a filled square: still readable.
+        logger.warning("Could not create the checkbox tick image", exc_info=True)
+    _tick_files[color] = path
+    return path
+
+
+def _tick_rule(color: str) -> str:
+    """``image: url(...);`` for a tick in ``color``, or nothing if there is no image."""
+    path = _tick_image(color)
+    return f'image: url("{path}");' if path else ""
+
+
 def get_theme() -> ThemeColors:
     """Get the current theme colors (convenience function)."""
     return ThemeManager.colors()
@@ -477,6 +606,9 @@ def get_app_stylesheet() -> str:
     theme_id = id(theme)
     if theme_id in _stylesheet_cache:
         return _stylesheet_cache[theme_id]
+
+    checked_tick = _tick_rule(contrasting_text_color(theme.accent))
+    disabled_tick = _tick_rule(_opaque(theme.text_muted))
 
     stylesheet = f"""
         QWidget {{
@@ -524,6 +656,12 @@ def get_app_stylesheet() -> str:
         QLineEdit:focus, QSpinBox:focus {{
             border-color: {theme.accent};
         }}
+        QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
+        QComboBox:disabled, QTextEdit:disabled, QPlainTextEdit:disabled {{
+            background-color: {theme.window_bg};
+            color: {theme.text_muted};
+            border-color: {theme.border_light};
+        }}
         QTextEdit, QPlainTextEdit {{
             background-color: {theme.input_bg};
             color: {theme.text_primary};
@@ -561,16 +699,49 @@ def get_app_stylesheet() -> str:
         QPushButton:pressed {{
             background-color: {theme.accent};
         }}
+        /* Room around the label, so a button is a target and not just its
+           text. Only for buttons free to size themselves: maximumWidth and
+           maximumHeight are 16777215 unless the code fixed the size, and
+           padding inside a fixed 20x20 or 24px-high button leaves no room
+           for its label at all. */
+        QPushButton[maximumWidth="16777215"][maximumHeight="16777215"] {{
+            padding: 5px 14px;
+            min-width: 44px;
+        }}
         QPushButton:disabled {{
-            background-color: {theme.border};
+            background-color: {theme.window_bg};
             color: {theme.text_muted};
+            border-color: {theme.border_light};
         }}
         QCheckBox {{
             color: {theme.text_primary};
         }}
-        QCheckBox::indicator {{
-            width: 16px;
-            height: 16px;
+        /* The box is drawn here rather than left to the desktop style, which
+           paints it from the desktop palette: next to nothing on a dark theme
+           (an unchecked box was invisible, a checked one a floating tick). */
+        QCheckBox::indicator, QGroupBox::indicator {{
+            width: 14px;
+            height: 14px;
+            border: 1px solid {theme.text_muted};
+            border-radius: 3px;
+            background-color: {theme.input_bg};
+        }}
+        QCheckBox::indicator:hover, QGroupBox::indicator:hover {{
+            border-color: {theme.accent};
+        }}
+        QCheckBox::indicator:checked, QGroupBox::indicator:checked {{
+            border-color: {theme.accent};
+            background-color: {theme.accent};
+            {checked_tick}
+        }}
+        QCheckBox::indicator:disabled, QGroupBox::indicator:disabled {{
+            border-color: {theme.border};
+            background-color: {theme.window_bg};
+        }}
+        QCheckBox::indicator:checked:disabled, QGroupBox::indicator:checked:disabled {{
+            border-color: {theme.border};
+            background-color: {theme.border};
+            {disabled_tick}
         }}
         QRadioButton {{
             color: {theme.text_primary};
@@ -578,6 +749,10 @@ def get_app_stylesheet() -> str:
         QLabel {{
             color: {theme.text_primary};
             background: transparent;
+        }}
+        /* A control that cannot be used has to look like it */
+        QCheckBox:disabled, QRadioButton:disabled, QLabel:disabled, QGroupBox:disabled {{
+            color: {theme.text_muted};
         }}
         QScrollArea {{
             border: none;

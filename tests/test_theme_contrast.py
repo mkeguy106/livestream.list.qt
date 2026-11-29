@@ -69,6 +69,55 @@ def test_every_builtin_theme_accent_meets_wcag_aa():
 
     for slug, data in BUILTIN_THEMES.items():
         accent = theme_data_to_theme_colors(data).accent
-        lums = sorted([_relative_luminance(contrasting_text_color(accent)), _relative_luminance(accent)])
+        lums = sorted(
+            [_relative_luminance(contrasting_text_color(accent)), _relative_luminance(accent)]
+        )
         ratio = (lums[1] + 0.05) / (lums[0] + 0.05)
         assert ratio >= 4.5, f"{slug}: accent {accent} only reaches {ratio:.2f}:1"
+
+
+# --- links -------------------------------------------------------------------
+
+
+def _builtin_theme_colors():
+    from livestream_list.core.theme_data import BUILTIN_THEMES, theme_data_to_theme_colors
+
+    return {slug: theme_data_to_theme_colors(data) for slug, data in BUILTIN_THEMES.items()}
+
+
+def test_links_are_readable_on_every_plain_background_of_every_builtin_theme():
+    # An unstyled <a> in a label was drawn in the desktop's default link blue:
+    # 2.1:1 on the dark theme. The link color now comes from the theme.
+    from livestream_list.gui.theme import (
+        LINK_MIN_CONTRAST,
+        _contrast_ratio,
+        _opaque,
+        link_backgrounds,
+        link_color,
+    )
+
+    for slug, theme in _builtin_theme_colors().items():
+        color = link_color(theme)
+        for background in link_backgrounds(theme):
+            ratio = _contrast_ratio(color, _opaque(background))
+            assert ratio >= LINK_MIN_CONTRAST, (
+                f"{slug}: link {color} on {background} only reaches {ratio:.2f}:1"
+            )
+
+
+def test_link_color_falls_back_to_the_text_color_when_nothing_else_is_readable():
+    from livestream_list.gui.theme import DARK_THEME, ThemeColors, link_color
+
+    fields = dict(vars(DARK_THEME))
+    # Every link-like color is the background itself; only the text is left
+    for name in ("chat_url", "status_info", "accent", "accent_hover"):
+        fields[name] = fields["window_bg"]
+    assert link_color(ThemeColors(**fields)) == fields["text_primary"]
+
+
+def test_link_color_survives_a_theme_with_a_malformed_color():
+    from livestream_list.gui.theme import DARK_THEME, ThemeColors, link_color
+
+    fields = dict(vars(DARK_THEME))
+    fields["chat_url"] = "not-a-color"
+    assert link_color(ThemeColors(**fields)).startswith("#")
