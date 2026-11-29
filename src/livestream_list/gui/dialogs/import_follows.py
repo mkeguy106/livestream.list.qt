@@ -1,9 +1,11 @@
-"""Dialog for OAuth login and importing followed channels."""
+"""Dialog for logging in to Twitch and, optionally, importing followed channels."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+import time
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -11,7 +13,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QLabel,
-    QMessageBox,
     QProgressBar,
     QPushButton,
     QStackedWidget,
@@ -20,19 +21,68 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.models import Channel, StreamPlatform
+from ..safe_text import set_plain_text
+from .themed import set_tone
 
 if TYPE_CHECKING:
     from ..app import Application
 
 logger = logging.getLogger(__name__)
 
+# How long the browser authorization may take before the login is given up.
+LOGIN_TIMEOUT_SECONDS = 120
+
+_PAGE_LOGIN, _PAGE_WAITING, _PAGE_READY, _PAGE_IMPORTING = range(4)
+
+
+def import_summary(added: int, total: int) -> str:
+    """Say how an import went: what is new, and what was already there.
+
+    ``total`` is how many channels the site returned and ``added`` how many of
+    them were not in the list yet. "Added 0 channels" used to be all there was
+    when everything had been imported before.
+    """
+    existing = total - added
+    if added == 0:
+        if total == 1:
+            return "Nothing new to add: the 1 channel found is already in your list."
+        return f"Nothing new to add: all {total} channels found are already in your list."
+    text = f"Added {added} new channel{'' if added == 1 else 's'}."
+    if existing == 1:
+        text += " 1 was already in your list."
+    elif existing > 1:
+        text += f" {existing} were already in your list."
+    return text
+
+
+def login_failure_message(site: str, *, timed_out: bool, error: str = "") -> str:
+    """Why a browser login did not finish, in words for the user.
+
+    ``error`` is exception text; it goes after the plain sentence, never
+    instead of it.
+    """
+    if error:
+        return f"{site} login could not be completed. Try again. ({error})"
+    if timed_out:
+        minutes = LOGIN_TIMEOUT_SECONDS // 60
+        return f"{site} login was not completed (timed out after {minutes} minutes). Try again."
+    return (
+        f"{site} login was not completed: it was denied in the browser, or {site} "
+        "did not accept it. Try again."
+    )
+
 
 class ImportFollowsDialog(QDialog):
-    """Dialog for OAuth login and importing followed channels."""
+    """Log in to Twitch; importing the followed channels is an optional second step.
 
-    # Signals for thread-safe UI updates
-    login_complete = Signal()
-    import_complete = Signal(list)
+    Opened with ``start_import=True`` (the "Import Follows" buttons) it goes
+    straight to the import when already logged in.
+    """
+
+    # Signals for thread-safe UI updates. Results travel in the signal, not in
+    # attributes written from the worker thread.
+    login_complete = Signal(bool, str)  # timed out, exception text
+    import_complete = Signal(object)  # list[Channel] or Exception
 
     def __init__(
         self,
@@ -46,9 +96,14 @@ class ImportFollowsDialog(QDialog):
         self.platform = platform
         self._start_import = start_import
         self._added_count = 0  # Track imported channels
+        site = platform.label
 
-        self.setWindowTitle(f"Import {platform.value.title()} Follows")
-        self.setMinimumWidth(400)
+        logged_in = bool(self.app.settings.twitch.access_token)
+        if start_import and logged_in:
+            self.setWindowTitle(f"Import {site} Follows")
+        else:
+            self.setWindowTitle(f"Log in to {site}")
+        self.setMinimumWidth(420)
 
         layout = QVBoxLayout(self)
 
@@ -62,14 +117,23 @@ class ImportFollowsDialog(QDialog):
         login_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         login_label = QLabel(
-            f"Log in to {platform.value.title()} to import your followed channels."
+            "Log in to send chat messages, receive whispers and import the channels you follow."
         )
         login_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        login_label.setWordWrap(True)
         login_layout.addWidget(login_label)
 
-        login_btn = QPushButton(f"Login with {platform.value.title()}")
-        login_btn.clicked.connect(self._start_login)
-        login_layout.addWidget(login_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        self.login_btn = QPushButton(f"Log in with {site}")
+        self.login_btn.setToolTip(f"Opens {site} in your browser to authorize this app")
+        self.login_btn.clicked.connect(self._start_login)
+        login_layout.addWidget(self.login_btn, 0, Qt.AlignmentFlag.AlignCenter)
+
+        # Why the last attempt failed. Empty until one does.
+        self.login_error_label = QLabel("")
+        self.login_error_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.login_error_label.setWordWrap(True)
+        set_tone(self.login_error_label, "error")
+        login_layout.addWidget(self.login_error_label)
 
         self.stack.addWidget(login_page)
 
@@ -79,28 +143,35 @@ class ImportFollowsDialog(QDialog):
         waiting_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         waiting_label = QLabel(
-            "Waiting for authorization...\nPlease complete login in your browser."
+            "Waiting for authorization...\nFinish logging in in your browser, then come back here."
         )
         waiting_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         waiting_layout.addWidget(waiting_label)
 
         self.stack.addWidget(waiting_page)
 
-        # Ready page
+        # Ready page: logged in. Importing is offered, not assumed.
         ready_page = QWidget()
         ready_layout = QVBoxLayout(ready_page)
         ready_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        ready_label = QLabel(
-            f"You're logged in to {platform.value.title()}!\n"
-            "Ready to import your followed channels."
-        )
-        ready_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ready_layout.addWidget(ready_label)
+        self.ready_label = QLabel()
+        self.ready_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        set_tone(self.ready_label, "success", "font-weight: bold;")
+        ready_layout.addWidget(self.ready_label)
 
-        import_btn = QPushButton("Import Followed Channels")
-        import_btn.clicked.connect(self._start_import_follows)
-        ready_layout.addWidget(import_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        ready_hint = QLabel(
+            "You can close this window now.\n"
+            "To also add every channel you follow, click the button below."
+        )
+        ready_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ready_hint.setWordWrap(True)
+        ready_layout.addWidget(ready_hint)
+
+        self.import_btn = QPushButton("Import Followed Channels")
+        self.import_btn.setAutoDefault(False)
+        self.import_btn.clicked.connect(self._start_import_follows)
+        ready_layout.addWidget(self.import_btn, 0, Qt.AlignmentFlag.AlignCenter)
 
         self.stack.addWidget(ready_page)
 
@@ -111,6 +182,7 @@ class ImportFollowsDialog(QDialog):
 
         self.import_label = QLabel("Fetching followed channels...")
         self.import_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.import_label.setWordWrap(True)
         importing_layout.addWidget(self.import_label)
 
         self.import_progress = QProgressBar()
@@ -119,7 +191,7 @@ class ImportFollowsDialog(QDialog):
 
         self.import_detail = QLabel("")
         self.import_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.import_detail.setStyleSheet("color: gray;")
+        set_tone(self.import_detail, "hint")
         importing_layout.addWidget(self.import_detail)
 
         self.stack.addWidget(importing_page)
@@ -129,28 +201,41 @@ class ImportFollowsDialog(QDialog):
         self.close_btn.clicked.connect(self.accept)
         layout.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignCenter)
 
+        # Connected once: connecting per attempt ran the handler once for
+        # every earlier attempt as well.
+        self.login_complete.connect(self._on_login_complete)
+        self.import_complete.connect(self._on_import_result)
+
         # Determine initial state
-        if self.app.settings.twitch.access_token:
+        if logged_in:
+            self._show_ready()
             if start_import:
-                self.stack.setCurrentIndex(2)  # Ready
                 QTimer.singleShot(100, self._start_import_follows)
-            else:
-                self.stack.setCurrentIndex(2)  # Ready
         else:
-            self.stack.setCurrentIndex(0)  # Login
+            self.stack.setCurrentIndex(_PAGE_LOGIN)
+
+    def _show_ready(self) -> None:
+        login = self.app.settings.twitch.login_name
+        # The name comes from Twitch: plain text, never markup.
+        set_plain_text(self.ready_label, f"Logged in as {login}." if login else "Logged in.")
+        self.stack.setCurrentIndex(_PAGE_READY)
+        self.close_btn.setDefault(True)
 
     def _start_login(self) -> None:
         """Start the OAuth login flow."""
-        self.stack.setCurrentIndex(1)  # Waiting
+        set_plain_text(self.login_error_label, "")
+        self.stack.setCurrentIndex(_PAGE_WAITING)
 
-        def login_thread() -> bool:
+        def run_login() -> None:
+            started = time.monotonic()
+            error = ""
             try:
                 from ...api.twitch import TwitchApiClient
 
                 client = TwitchApiClient(self.app.settings.twitch)
 
                 async def do_login() -> bool:
-                    success = await client.oauth_login(timeout=120)
+                    success = await client.oauth_login(timeout=LOGIN_TIMEOUT_SECONDS)
                     if success:
                         self.app.settings.save()
                     return success
@@ -158,98 +243,114 @@ class ImportFollowsDialog(QDialog):
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
                 try:
-                    return loop.run_until_complete(do_login())
+                    loop.run_until_complete(do_login())
                 finally:
                     loop.close()
             except Exception as e:
                 logger.error(f"Login error: {e}")
-                return False
-
-        def on_complete() -> None:
-            if self.app.settings.twitch.access_token:
-                self.stack.setCurrentIndex(2)  # Ready
-            else:
-                self.stack.setCurrentIndex(0)  # Back to login
-                QMessageBox.warning(self, "Login Failed", "Failed to log in. Please try again.")
-
-        # Connect signal for thread-safe callback
-        self.login_complete.connect(on_complete)
-
-        def run_login() -> None:
-            login_thread()
+                error = str(e) or type(e).__name__
+            # oauth_login() only reports success or failure. A failure that
+            # used up the whole wait is a timeout; an earlier one means the
+            # request was denied or the token was rejected.
+            timed_out = time.monotonic() - started >= LOGIN_TIMEOUT_SECONDS
             # Emit signal to update UI on main thread
-            self.login_complete.emit()
+            self.login_complete.emit(timed_out, error)
 
-        import threading
+        threading.Thread(target=run_login, daemon=True).start()
 
-        thread = threading.Thread(target=run_login)
-        thread.daemon = True
-        thread.start()
+    def _on_login_complete(self, timed_out: bool, error: str) -> None:
+        if self.app.settings.twitch.access_token:
+            self._show_ready()
+            return
+        self.stack.setCurrentIndex(_PAGE_LOGIN)
+        set_plain_text(
+            self.login_error_label,
+            login_failure_message(self.platform.label, timed_out=timed_out, error=error),
+        )
 
     def _start_import_follows(self) -> None:
         """Start importing followed channels."""
-        self.stack.setCurrentIndex(3)  # Importing
+        self.setWindowTitle(f"Import {self.platform.label} Follows")
+        self.stack.setCurrentIndex(_PAGE_IMPORTING)
         self.close_btn.setEnabled(False)
 
-        def import_thread() -> list[Channel]:
+        def run_import() -> None:
+            result: object
             try:
                 from ...api.twitch import TwitchApiClient
 
                 async def do_import() -> list[Channel]:
                     client = TwitchApiClient(self.app.settings.twitch)
                     client._session = None
-
-                    # Get followed channels (uses current authenticated user)
                     try:
-                        channels = await client.get_followed_channels()
-                    except PermissionError as e:
-                        logger.error(f"Permission error: {e}")
-                        return []
-
-                    await client.close()
-                    return channels
+                        # Uses the current authenticated user
+                        return await client.get_followed_channels()
+                    finally:
+                        await client.close()
 
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
                 try:
-                    return loop.run_until_complete(do_import())
+                    result = loop.run_until_complete(do_import())
                 finally:
                     loop.close()
             except Exception as e:
                 logger.error(f"Import error: {e}")
-                return []
+                result = e
+            self.import_complete.emit(result)
 
-        def process_channels(channels: list[Channel]) -> None:
-            if not channels:
-                self.import_label.setText("No channels found or error occurred.")
-                self.close_btn.setEnabled(True)
-                return
+        threading.Thread(target=run_import, daemon=True).start()
 
-            self.import_progress.setRange(0, len(channels))
-            monitor = self.app.monitor
+    def _on_import_result(self, result: object) -> None:
+        """Add the fetched channels, or say why there are none."""
+        site = self.platform.label
+        if isinstance(result, PermissionError):
+            # Raised for an expired or revoked token, and also when the token
+            # check itself could not reach Twitch.
+            self._finish_import(
+                f"{site} did not accept your login, or could not be reached. Check your "
+                "connection. If it keeps failing, log out and log in again in "
+                "Preferences > Accounts.",
+                failed=True,
+            )
+            return
+        if isinstance(result, Exception):
+            reason = str(result) or type(result).__name__
+            self._finish_import(f"Could not reach {site}: {reason}. Try again.", failed=True)
+            return
+        channels = result if isinstance(result, list) else []
+        if not channels:
+            # The client also returns an empty list when a request fails part
+            # way, so this cannot claim the account follows nobody.
+            self._finish_import(
+                f"{site} returned no followed channels. If you do follow channels "
+                "there, check your connection and try again."
+            )
+            return
 
-            added = 0
-            for i, ch in enumerate(channels):
-                if monitor and monitor.add_channel_direct(ch):
-                    added += 1
+        self.import_progress.setRange(0, len(channels))
+        monitor = self.app.monitor
 
-                self.import_progress.setValue(i + 1)
-                self.import_detail.setText(f"Added: {ch.display_name or ch.channel_id}")
-                QApplication.processEvents()
+        added = 0
+        for i, ch in enumerate(channels):
+            if monitor and monitor.add_channel_direct(ch):
+                added += 1
+                # Only for channels that really were added; duplicates are skipped.
+                set_plain_text(self.import_detail, f"Added: {ch.display_name or ch.channel_id}")
 
-            self.app.save_channels()
-            self.import_label.setText(f"Import complete! Added {added} channels.")
-            self.close_btn.setEnabled(True)
-            self._added_count = added  # Store for later use
+            self.import_progress.setValue(i + 1)
+            QApplication.processEvents()
 
-        # Connect signal for thread-safe callback
-        self.import_complete.connect(process_channels)
+        self.app.save_channels()
+        self._added_count = added  # Read by the caller after exec()
+        set_plain_text(self.import_detail, "")
+        self._finish_import(import_summary(added, len(channels)))
 
-        def run_import() -> None:
-            channels = import_thread()
-            self.import_complete.emit(channels)
-
-        import threading
-
-        thread = threading.Thread(target=run_import, daemon=True)
-        thread.start()
+    def _finish_import(self, message: str, failed: bool = False) -> None:
+        self.stack.setCurrentIndex(_PAGE_IMPORTING)
+        set_plain_text(self.import_label, message)
+        set_tone(self.import_label, "error" if failed else None)
+        if failed:
+            # No progress to show for something that never started.
+            self.import_progress.hide()
+        self.close_btn.setEnabled(True)
