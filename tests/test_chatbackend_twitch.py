@@ -573,3 +573,51 @@ async def test_server_ping_is_still_answered():
     await asyncio.wait_for(task, timeout=2)
 
     assert ws.sent == ["PONG :tmi.twitch.tv"]
+
+
+async def test_keepalive_against_a_real_websocket(monkeypatch):
+    """The keepalive cancels receive() on a timeout; check aiohttp's socket survives that.
+
+    Uses a WebSocket server on localhost, not Twitch.
+    """
+    from aiohttp import web
+
+    monkeypatch.setattr(base_mod, "KEEPALIVE_IDLE", 0.1)
+    monkeypatch.setattr(base_mod, "KEEPALIVE_PONG_TIMEOUT", 0.1)
+    answer_pings = True
+    server_got: list[str] = []
+
+    async def handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for msg in ws:
+            server_got.append(msg.data)
+            if msg.data.startswith("PING") and answer_pings:
+                await ws.send_str(":tmi.twitch.tv PONG tmi.twitch.tv :keepalive")
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = runner.addresses[0][1]
+
+    conn = TwitchChatConnection(oauth_token="tok")
+    conn._session = aiohttp.ClientSession()
+    conn._ws = await conn._session.ws_connect(f"ws://127.0.0.1:{port}/")
+    conn._channel_id = "chan"
+    conn._can_send = True
+    try:
+        task = asyncio.ensure_future(conn._read_loop())
+        await asyncio.sleep(0.5)  # several idle periods, each ended by a cancelled receive()
+        assert not task.done()
+        assert await conn.send_message("still works") is True
+
+        answer_pings = False  # the peer goes quiet without closing
+        await asyncio.wait_for(task, timeout=2)
+        assert "PRIVMSG #chan :still works" in server_got
+    finally:
+        await conn._cleanup()
+        await runner.cleanup()
