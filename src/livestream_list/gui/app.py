@@ -533,7 +533,10 @@ class Application(QApplication):
             else:
                 finish()
 
-        worker = AsyncWorker(init, monitor, parent=self)
+        # No monitor for this worker either: loading reads a file. With the
+        # monitor it reset the API sessions on its way out, which is just when
+        # the first refresh (started from on_loaded) is creating them.
+        worker = AsyncWorker(init, parent=self)
         worker.finished.connect(on_loaded)
         worker.error.connect(on_load_failed)
         self._track_worker(worker)

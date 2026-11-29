@@ -344,6 +344,25 @@ def test_successful_channel_load_reports_no_error(shell):
     assert shell.events == ["loaded 0", "init complete"]
 
 
+def test_loading_channels_does_not_touch_the_api_sessions(shell):
+    # The first refresh starts as soon as the load reports. The load worker
+    # used to reset every API session on its way out, under that refresh.
+    shell.monitor.channels = [object()]
+    resets_before_refresh: list[int] = []
+    shell.monitor.on_refresh_start = lambda: resets_before_refresh.append(
+        shell.monitor.session_resets
+    )
+
+    shell.start_async_init()
+    pump_until(lambda: shell.monitor.refreshes == 1 and not shell._active_workers)
+
+    # Exactly the refresh worker's own reset before it starts, and its own
+    # close and reset afterwards; nothing from the load.
+    assert resets_before_refresh == [1]
+    assert shell.monitor.session_resets == 2
+    assert shell.monitor.session_closes == 1
+
+
 # --- Twitch browser cookie lookup ---------------------------------------------------------------
 
 
