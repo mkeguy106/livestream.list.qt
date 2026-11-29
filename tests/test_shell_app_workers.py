@@ -23,9 +23,10 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, Signal
 from PySide6.QtWidgets import QApplication
 
+from livestream_list.core.models import StreamPlatform
 from livestream_list.core.settings import Settings
 from livestream_list.gui import app as app_module
-from livestream_list.gui.app import Application, AsyncWorker
+from livestream_list.gui.app import Application, AsyncWorker, describe_refresh_errors
 
 
 @pytest.fixture(scope="module")
@@ -249,14 +250,17 @@ def test_refresh_error_is_reported_after_the_callers_callback(shell):
     shell.monitor.livestreams = [
         SimpleNamespace(
             error_message="rate limited",
-            channel=SimpleNamespace(platform=SimpleNamespace(value="kick")),
+            channel=SimpleNamespace(platform=StreamPlatform.KICK),
         )
     ]
 
     shell.refresh(on_complete=lambda: shell.events.append("ready"))
     pump_until(lambda: not shell._active_workers)
 
-    assert shell.events == ["ready", "error: kick: rate limited"]
+    assert shell.events == [
+        "ready",
+        "error: Could not update Kick: rate limited. Showing last known status.",
+    ]
 
 
 def test_failed_refresh_is_reported_after_the_callers_callback(shell):
@@ -265,7 +269,158 @@ def test_failed_refresh_is_reported_after_the_callers_callback(shell):
     shell.refresh(on_complete=lambda: shell.events.append("ready"))
     pump_until(lambda: not shell._active_workers)
 
-    assert shell.events == ["ready", "error: Refresh failed: no network"]
+    assert shell.events == [
+        "ready",
+        "error: Could not check your channels: no network. Showing last known status.",
+    ]
+
+
+# --- wording of refresh problems ----------------------------------------------------
+
+
+def test_refresh_problem_names_the_platform_properly_and_puts_the_reason_last():
+    text = describe_refresh_errors(
+        [(StreamPlatform.YOUTUBE, "HTTP 503")] * 3, {StreamPlatform.YOUTUBE: 3}
+    )
+
+    assert text == "Could not update YouTube: HTTP 503. Showing last known status."
+
+
+def test_refresh_problem_says_when_only_some_channels_failed():
+    text = describe_refresh_errors(
+        [(StreamPlatform.TWITCH, "GraphQL error")] * 2,
+        {StreamPlatform.TWITCH: 40, StreamPlatform.KICK: 5},
+    )
+
+    assert text == (
+        "Could not update 2 of 40 Twitch channels: GraphQL error. Showing last known status."
+    )
+
+
+def test_refresh_problem_lists_every_platform_with_its_commonest_reason():
+    errors = [
+        (StreamPlatform.KICK, "timed out."),
+        (StreamPlatform.TWITCH, "HTTP 500"),
+        (StreamPlatform.TWITCH, "HTTP 503"),
+        (StreamPlatform.TWITCH, "HTTP 503"),
+    ]
+
+    text = describe_refresh_errors(errors, {StreamPlatform.TWITCH: 3, StreamPlatform.KICK: 1})
+
+    assert text == (
+        "Could not update Twitch (HTTP 503) or Kick (timed out). Showing last known status."
+    )
+
+
+def test_no_refresh_errors_means_no_text():
+    assert describe_refresh_errors([], {StreamPlatform.TWITCH: 3}) == ""
+
+
+# --- startup: stored Twitch browser token ---------------------------------------------
+
+
+class _TokenShell(Shell):
+    drop_malformed_twitch_browser_token = Application.drop_malformed_twitch_browser_token
+
+
+def test_stored_browser_token_of_the_wrong_shape_is_cleared_at_startup(qapp):
+    shell = _TokenShell(FakeMonitor())
+    shell.settings.twitch.browser_auth_token = "Mozilla/5.0 (not a token)"
+
+    shell.drop_malformed_twitch_browser_token()
+
+    assert shell.settings.twitch.browser_auth_token == ""
+    assert shell.settings_saves == 1
+
+
+def test_stored_browser_token_of_the_right_shape_is_kept(qapp):
+    shell = _TokenShell(FakeMonitor())
+    token = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5"
+    shell.settings.twitch.browser_auth_token = token
+
+    shell.drop_malformed_twitch_browser_token()
+
+    assert shell.settings.twitch.browser_auth_token == token
+    assert shell.settings_saves == 0
+
+
+def test_no_stored_browser_token_is_left_alone(qapp):
+    shell = _TokenShell(FakeMonitor())
+
+    shell.drop_malformed_twitch_browser_token()
+
+    assert shell.settings_saves == 0
+
+
+# --- startup: settings that could not be read -------------------------------------------
+
+
+def test_settings_load_problems_are_shown_once_as_plain_text(qapp, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[tuple[str, str, Qt.TextFormat]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "exec",
+        lambda box: shown.append((box.windowTitle(), box.text(), box.textFormat())),
+    )
+    problem = "Could not read settings from /x/settings.json (<b>ValueError</b>: bad)."
+    monkeypatch.setattr(app_module.settings_module, "LOAD_PROBLEMS", [problem])
+
+    assert app_module.show_settings_load_problems() is True
+    assert app_module.show_settings_load_problems() is False
+
+    assert shown == [("Settings Could Not Be Read", problem, Qt.TextFormat.PlainText)]
+
+
+def test_nothing_is_shown_when_settings_loaded_fine(qapp, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: pytest.fail("no box expected"))
+    monkeypatch.setattr(app_module.settings_module, "LOAD_PROBLEMS", [])
+
+    assert app_module.show_settings_load_problems() is False
+
+
+# --- launches nobody is watching ---------------------------------------------------------
+
+
+class _FailingLauncher:
+    last_error = 'Streamlink was not found: looked for "streamlink" on the PATH.'
+
+    def launch(self, livestream):
+        return None
+
+    def is_playing(self, key):
+        return False
+
+
+class _LaunchShell(Shell):
+    background_launch_failed = Signal(str, str)
+    _on_background_launch_failed = Application._on_background_launch_failed
+    _on_notification_open_stream_ui = Application._on_notification_open_stream_ui
+    open_builtin_chat = lambda self, livestream: None  # noqa: E731
+
+
+def test_auto_play_that_cannot_start_says_why_and_does_not_claim_to_play(qapp):
+    # The status bar used to read "Playing <name>" after a launch that
+    # started nothing.
+    shell = _LaunchShell(FakeMonitor())
+    shell.streamlink = _FailingLauncher()
+    statuses: list[str] = []
+    shell.main_window = SimpleNamespace(
+        set_status=statuses.append, refresh_stream_list=lambda: None
+    )
+    shell.background_launch_failed.connect(shell._on_background_launch_failed)
+    channel = SimpleNamespace(display_name="Somebody", channel_id="somebody")
+    livestream = SimpleNamespace(channel=channel, stream_key="twitch:somebody")
+
+    shell._launch_stream(livestream)
+    shell._on_notification_open_stream_ui(livestream)
+    flush()
+
+    assert statuses == [f"Could not play Somebody: {_FailingLauncher.last_error}"]
 
 
 def test_manual_refresh_during_a_refresh_runs_one_more_afterwards(shell):
@@ -330,7 +485,7 @@ def test_failed_channel_load_still_finishes_startup(shell):
     assert shell.events == [
         "loaded 0",
         "init complete",
-        "error: Could not load channels: channels.json: permission denied",
+        "error: Could not load your channel list: channels.json: permission denied",
     ]
 
 

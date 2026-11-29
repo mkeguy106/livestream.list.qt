@@ -10,23 +10,90 @@ import threading
 import time
 import traceback
 import weakref
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from PySide6.QtCore import SIGNAL, QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from .. import __version__
 from ..chat.manager import ChatManager
-from ..core.models import Livestream
+from ..core import settings as settings_module
+from ..core.models import Livestream, StreamPlatform
 from ..core.monitor import StreamMonitor
 from ..core.settings import Settings, get_config_dir
 from ..core.streamlink import StreamlinkLauncher
 from ..notifications.notifier import Notifier
 from .kwin_placement import WAYLAND_APP_ID, KWinPlacement
-from .theme import ThemeManager, get_app_stylesheet
+from .theme import ThemeManager, apply_theme_palette, get_app_stylesheet
 
 logger = logging.getLogger(__name__)
+
+
+def describe_refresh_errors(
+    errors: Iterable[tuple[StreamPlatform, str]], totals: dict[StreamPlatform, int]
+) -> str:
+    """Status-bar text for a refresh in which some channels could not be checked.
+
+    ``errors`` holds one (platform, reason) per channel that failed and
+    ``totals`` how many channels each platform has. Returns "" when nothing
+    failed.
+
+    Says which platform, in its proper name, and whether all of it or only
+    some channels failed; the commonest reason goes after the plain words.
+    The list keeps showing what was known before the failure (the monitor
+    holds live channels live through a failed poll), which is what the last
+    sentence tells the user.
+    """
+    reasons: dict[StreamPlatform, Counter[str]] = {}
+    for platform, reason in errors:
+        reasons.setdefault(platform, Counter())[reason.strip().rstrip(".")] += 1
+    if not reasons:
+        return ""
+
+    parts: list[tuple[str, str]] = []
+    for platform in StreamPlatform:
+        if platform not in reasons:
+            continue
+        failed = sum(reasons[platform].values())
+        total = totals.get(platform, failed)
+        what = platform.label
+        if failed < total:
+            what = f"{failed} of {total} {platform.label} channels"
+        parts.append((what, reasons[platform].most_common(1)[0][0]))
+
+    if len(parts) == 1:
+        what, reason = parts[0]
+        sentence = f"Could not update {what}: {reason}."
+    else:
+        listed = [f"{what} ({reason})" for what, reason in parts]
+        sentence = "Could not update " + ", ".join(listed[:-1]) + " or " + listed[-1] + "."
+    return sentence + " Showing last known status."
+
+
+def show_settings_load_problems(parent: QWidget | None = None) -> bool:
+    """Tell the user, once, that settings.json could not be read at startup.
+
+    Settings.load() never raises: it sets the unreadable file aside and
+    carries on with defaults, and records what it did in LOAD_PROBLEMS. Without
+    this the user's preferences were simply gone one morning with nothing to
+    say why or where the old file went. Returns whether anything was shown.
+    """
+    problems = list(settings_module.LOAD_PROBLEMS)
+    if not problems:
+        return False
+    # Reported; a second window or a later call must not repeat it
+    settings_module.LOAD_PROBLEMS.clear()
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle("Settings Could Not Be Read")
+    # The messages quote a file path and an error text
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText("\n\n".join(problems))
+    box.addButton("OK", QMessageBox.ButtonRole.AcceptRole)
+    box.exec()
+    return True
 
 
 class MainThreadWatchdog(QObject):
@@ -271,6 +338,9 @@ class Application(QApplication):
     open_stream_requested = Signal(object)  # Livestream - for notification Watch button
     turbo_auth_failed = Signal(object)  # Livestream - streamlink turbo auth rejected
     streamlink_bad_args = Signal(str)  # Unrecognized streamlink arguments
+    # A launch nobody was watching (auto-play, a notification's Watch button)
+    # started nothing: channel name, reason
+    background_launch_failed = Signal(str, str)
     # Result of the background browser-cookie lookup ("" = nothing found)
     _twitch_browser_token_found = Signal(str)
 
@@ -351,6 +421,7 @@ class Application(QApplication):
         ThemeManager.set_settings(self.settings)
         self._load_custom_theme()
         self.setStyleSheet(get_app_stylesheet())
+        apply_theme_palette()
 
         # Initialize YouTube web profile early so cookie tracker is populated
         # before any UI checks has_youtube_login() (e.g. Preferences > Accounts)
@@ -367,11 +438,13 @@ class Application(QApplication):
 
         # Connect signal for notification watch button UI updates
         self.open_stream_requested.connect(self._on_notification_open_stream_ui)
+        self.background_launch_failed.connect(self._on_background_launch_failed)
 
         # Initialize core services
         self.monitor = StreamMonitor(self.settings)
         # Extract browser auth-token if logged in but missing it
         self._twitch_browser_token_found.connect(self._on_twitch_browser_token_found)
+        self.drop_malformed_twitch_browser_token()
         self.refresh_twitch_browser_token()
 
         self.streamlink = StreamlinkLauncher(
@@ -442,6 +515,27 @@ class Application(QApplication):
         else:
             logger.warning(f"Custom theme '{slug}' not found, falling back to dark")
             self.settings.theme_mode = ThemeMode.DARK
+
+    def drop_malformed_twitch_browser_token(self) -> None:
+        """Forget a stored Twitch browser token that cannot be a token.
+
+        An older version could store whatever it found in a cookie database
+        under that name. A value of the wrong shape is no use to Twitch, and
+        left in place it would be passed to streamlink with every Twitch
+        launch for good, because a stored token also stops the lookup that
+        would replace it.
+        """
+        token = self.settings.twitch.browser_auth_token
+        if not token:
+            return
+        # Imported here, on the GUI thread: the module pulls in QtWidgets.
+        from .youtube_login import is_twitch_auth_token
+
+        if is_twitch_auth_token(token):
+            return
+        logger.warning("Discarding a stored Twitch browser token that is not a token")
+        self.settings.twitch.browser_auth_token = ""
+        self.save_settings()
 
     def refresh_twitch_browser_token(self) -> None:
         """Look for the Twitch session cookie in the user's browsers, in the background.
@@ -518,7 +612,7 @@ class Application(QApplication):
             # Carry on with whatever was loaded. With no handler here the
             # window stayed on "Loading channels..." for good and the refresh
             # timer never started.
-            message = f"Could not load channels: {error_msg}"
+            message = f"Could not load your channel list: {error_msg}"
             channel_count = len(monitor.channels)
             if on_channels_loaded:
                 on_channels_loaded(channel_count)
@@ -574,12 +668,18 @@ class Application(QApplication):
 
         async def refresh() -> dict[str, Any]:
             await monitor.refresh()
-            # Collect any error messages from livestreams
-            errors: list[str] = []
-            for ls in monitor.livestreams:
+            # Collect what could not be checked, and out of how many
+            livestreams = monitor.livestreams
+            errors: list[tuple[StreamPlatform, str]] = []
+            totals: Counter[StreamPlatform] = Counter()
+            for ls in livestreams:
+                totals[ls.channel.platform] += 1
                 if ls.error_message:
-                    errors.append(f"{ls.channel.platform.value}: {ls.error_message}")
-            return {"livestreams": monitor.livestreams, "errors": errors}
+                    errors.append((ls.channel.platform, ls.error_message))
+            return {
+                "livestreams": livestreams,
+                "error_text": describe_refresh_errors(errors, dict(totals)),
+            }
 
         def on_finished(result: object) -> None:
             self._refresh_in_progress = False
@@ -589,16 +689,12 @@ class Application(QApplication):
                 self._chat_window.update_livestreams(monitor.livestreams)
             error_msg = ""
             if result and isinstance(result, dict):
-                errors = result.get("errors", [])
-                if errors:
-                    # Show unique errors only
-                    unique_errors = list(set(errors))[:3]  # Limit to 3 unique errors
-                    error_msg = "; ".join(unique_errors)
+                error_msg = str(result.get("error_text", ""))
             done(error_msg)
 
         def on_error(error_msg: str) -> None:
             self._refresh_in_progress = False
-            done(f"Refresh failed: {error_msg}")
+            done(f"Could not check your channels: {error_msg}. Showing last known status.")
 
         def done(error_msg: str) -> None:
             # The caller's callback goes first. It is what puts "Ready" in the
@@ -720,7 +816,18 @@ class Application(QApplication):
         if not self.streamlink:
             return
         process = self.streamlink.launch(livestream)
-        if process is None or process.stdout is None:
+        if process is None:
+            # Nobody clicked anything, so no dialog: a line in the status bar.
+            # (No reason means a launch of this stream was already under way.)
+            reason = self.streamlink.last_error
+            if reason:
+                name = livestream.channel.display_name or livestream.channel.channel_id
+                try:
+                    self.background_launch_failed.emit(name, reason)
+                except RuntimeError:
+                    pass  # The application object is gone; we are shutting down
+            return
+        if process.stdout is None:
             return
         if not self.settings.streamlink.show_console:
             # The launcher is reading the output itself (to explain a failed
@@ -734,12 +841,20 @@ class Application(QApplication):
 
             ProcessOutputReader(process).start()
 
+    def _on_background_launch_failed(self, name: str, reason: str) -> None:
+        """Say in the status bar why an auto-play or Watch launch started nothing."""
+        if self.main_window:
+            self.main_window.set_status(f"Could not play {name}: {reason}")
+
     def _on_notification_open_stream_ui(self, livestream: Livestream) -> None:
         """Handle UI updates after stream launched from notification."""
         if self.main_window:
             # Refresh will pick up playing state from streamlink.is_playing()
             self.main_window.refresh_stream_list()
-            self.main_window.set_status(f"Playing {livestream.channel.display_name}")
+            # Only claim it is playing if it is: a failed launch has already
+            # put its reason in the status bar.
+            if self.streamlink and self.streamlink.is_playing(livestream.stream_key):
+                self.main_window.set_status(f"Playing {livestream.channel.display_name}")
 
         # Open built-in chat on main thread (if enabled)
         if (
@@ -751,8 +866,6 @@ class Application(QApplication):
 
     def _on_turbo_auth_failed(self, livestream: Livestream) -> None:
         """Handle turbo-authenticated streamlink launch failure (main thread)."""
-        from PySide6.QtWidgets import QMessageBox
-
         msg = QMessageBox(self.main_window)
         msg.setIcon(QMessageBox.Icon.Warning)
         msg.setWindowTitle("Streamlink Authentication Failed")
@@ -776,11 +889,11 @@ class Application(QApplication):
 
     def _on_streamlink_bad_args(self, bad_args: str) -> None:
         """Handle streamlink failing due to unrecognized arguments (main thread)."""
-        from PySide6.QtWidgets import QMessageBox
-
         msg = QMessageBox(self.main_window)
         msg.setIcon(QMessageBox.Icon.Warning)
         msg.setWindowTitle("Streamlink Update Required")
+        # The argument names are quoted from streamlink's own output
+        msg.setTextFormat(Qt.TextFormat.PlainText)
         msg.setText(
             f"Streamlink does not recognize the argument(s): {bad_args}\n\n"
             "Your version of streamlink may be outdated. Please download the latest "
@@ -973,7 +1086,10 @@ class Application(QApplication):
             # Show most recent first
             for entry in reversed(log):
                 ts = entry["timestamp"].astimezone().strftime("%Y-%m-%d %H:%M")
-                platform = entry["platform"].capitalize()
+                try:
+                    platform = StreamPlatform(entry["platform"]).label
+                except ValueError:
+                    platform = str(entry["platform"])
                 name = entry["display_name"]
                 game = entry["game"]
                 line = f"[{ts}] [{platform}] {name}"
@@ -1056,8 +1172,6 @@ def run(*, allow_multiple: bool = False) -> int:
 
         guard = SingleInstanceGuard(parent=app)
         if guard.is_already_running():
-            from PySide6.QtWidgets import QMessageBox
-
             QMessageBox.warning(
                 None,
                 "Already Running",
@@ -1145,5 +1259,9 @@ def run(*, allow_multiple: bool = False) -> int:
         on_channels_loaded=on_channels_loaded,
         on_init_complete=on_init_complete,
     )
+
+    # Once the event loop runs and the window is on screen: if settings.json
+    # could not be read, say so before the user wonders where everything went.
+    QTimer.singleShot(0, lambda: show_settings_load_problems(main_window))
 
     return app.exec()
