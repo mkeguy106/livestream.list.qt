@@ -230,6 +230,10 @@ class TwitchApiClient(BaseApiClient):
                     logger.error("Token validation failed")
                     self.settings.access_token = ""
                     return False
+            elif server.error:
+                # Denied or rejected: the wait ended early, it did not time out
+                logger.error("OAuth login failed: %.200s", server.error)
+                return False
             else:
                 logger.error("OAuth login timed out")
                 return False

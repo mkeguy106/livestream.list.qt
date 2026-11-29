@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import secrets
 import socket
@@ -14,6 +15,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 logger = logging.getLogger(__name__)
+
+# How often a pending wait checks whether the callback has arrived.
+WAIT_POLL_INTERVAL = 0.1
 
 # HTML page for Kick OAuth code flow - shows success and closes
 KICK_CALLBACK_HTML = """<!DOCTYPE html>
@@ -104,6 +108,11 @@ CALLBACK_HTML = """<!DOCTYPE html>
         (function() {
             const hash = window.location.hash.substring(1);
             const params = new URLSearchParams(hash);
+            // The fragment holds the access token. Drop it from the address
+            // bar and from this history entry now that it has been read.
+            if (window.history && window.history.replaceState) {
+                window.history.replaceState(null, '', window.location.pathname);
+            }
             const token = params.get('access_token');
             const state = params.get('state');
             const error = params.get('error');
@@ -113,6 +122,8 @@ CALLBACK_HTML = """<!DOCTYPE html>
                 statusEl.className = 'error';
                 statusEl.textContent = 'Auth failed: ' +
                     (params.get('error_description') || error);
+                // Tell the app, so it stops waiting for a token.
+                fetch('/token?error=' + encodeURIComponent(error)).catch(() => {});
                 return;
             }
 
@@ -158,6 +169,7 @@ class ReuseAddrHTTPServer(HTTPServer):
     expected_state: str | None
     code_callback: Callable[[str], None] | None
     token_callback: Callable[[str], None] | None
+    error_callback: Callable[[str], None] | None
 
 
 class OAuthCallbackHandler(BaseHTTPRequestHandler):
@@ -168,6 +180,23 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         """Suppress default logging."""
         pass
+
+    def _send_error_page(self, status: int, message: str) -> None:
+        """Serve the "authorization failed" page and end the app's wait."""
+        # str.format() cannot fill this template: the braces of its CSS are
+        # read as fields and raise KeyError, which used to leave the browser
+        # with an empty reply and the app waiting out its whole timeout. The
+        # message can come straight from the request, so it is escaped.
+        page = KICK_ERROR_HTML.replace("{error}", html.escape(message))
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(page.encode())
+        self._report_error(message)
+
+    def _report_error(self, message: str) -> None:
+        if self.server.error_callback:
+            self.server.error_callback(message)
 
     def do_GET(self) -> None:
         """Handle GET requests."""
@@ -181,23 +210,15 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
             state = params.get("state", [None])[0]
 
             if error:
-                # OAuth error
+                # OAuth error (for example the user clicked Deny)
                 desc = params.get("error_description", [error])[0]
-                html = KICK_ERROR_HTML.format(error=desc)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html")
-                self.end_headers()
-                self.wfile.write(html.encode())
+                self._send_error_page(200, desc)
             elif code:
                 # Authorization code flow (Kick) - code in query param
                 # Validate state parameter to prevent CSRF attacks
                 if self.server.expected_state and state != self.server.expected_state:
                     logger.warning("OAuth state mismatch - possible CSRF attack")
-                    html = KICK_ERROR_HTML.format(error="Invalid state parameter")
-                    self.send_response(400)
-                    self.send_header("Content-Type", "text/html")
-                    self.end_headers()
-                    self.wfile.write(html.encode())
+                    self._send_error_page(400, "Invalid state parameter")
                     return
 
                 if self.server.code_callback:
@@ -218,6 +239,16 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
             # Receive the token from JavaScript (Twitch implicit flow)
             token = params.get("access_token", [None])[0]
             state = params.get("state", [None])[0]
+            error = params.get("error", [None])[0]
+
+            if error:
+                # The callback page found an error in the URL fragment
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"OK")
+                self._report_error(error)
+                return
 
             # Validate state parameter to prevent CSRF attacks
             if self.server.expected_state and state != self.server.expected_state:
@@ -226,6 +257,7 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/plain")
                 self.end_headers()
                 self.wfile.write(b"Invalid state parameter")
+                self._report_error("Invalid state parameter")
                 return
 
             if token and self.server.token_callback:
@@ -258,6 +290,7 @@ class OAuthServer:
         self._thread: Thread | None = None
         self._token: str | None = None
         self._code: str | None = None
+        self._error: str | None = None
         self._token_event = threading.Event()
         self._code_event = threading.Event()
         self._stopped = False
@@ -289,6 +322,20 @@ class OAuthServer:
         """Get the expected state for validation."""
         return self._expected_state
 
+    @property
+    def error(self) -> str | None:
+        """Why authorization failed (denied, state mismatch), if it did.
+
+        Comes from the callback request, so treat it as untrusted text.
+        """
+        return self._error
+
+    def _on_error(self, error: str) -> None:
+        """Callback when authorization failed. Ends any pending wait."""
+        self._error = error
+        self._token_event.set()
+        self._code_event.set()
+
     def _on_token(self, token: str) -> None:
         """Callback when token is received (implicit flow)."""
         self._token = token
@@ -310,6 +357,7 @@ class OAuthServer:
         self._server = ReuseAddrHTTPServer(("localhost", self._port), OAuthCallbackHandler)
         self._server.token_callback = self._on_token
         self._server.code_callback = self._on_code
+        self._server.error_callback = self._on_error
         self._server.expected_state = self._expected_state
 
         self._thread = Thread(target=self._server.serve_forever, daemon=True)
@@ -333,6 +381,22 @@ class OAuthServer:
 
         logger.info("OAuth server stopped")
 
+    async def _wait(self, event: threading.Event, timeout: float) -> bool:
+        """Wait until the event is set. False on timeout or when stopped.
+
+        Polled from the event loop instead of blocking an executor thread in
+        Event.wait(): executor threads are joined when the interpreter exits,
+        so quitting the app during a pending login kept the process alive for
+        the rest of the timeout.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not event.is_set():
+            if self._stopped or loop.time() >= deadline:
+                return False
+            await asyncio.sleep(WAIT_POLL_INTERVAL)
+        return True
+
     async def wait_for_token(self, timeout: float = 300) -> str | None:
         """
         Wait for the OAuth token to be received.
@@ -341,16 +405,12 @@ class OAuthServer:
             timeout: Maximum seconds to wait.
 
         Returns:
-            The access token, or None if timed out.
+            The access token, or None if timed out or authorization failed
+            (see the error property).
         """
         try:
-            loop = asyncio.get_running_loop()
-            got_token = await loop.run_in_executor(
-                None, lambda: self._token_event.wait(timeout=timeout)
-            )
-            if got_token:
-                return self._token
-            return None
+            await self._wait(self._token_event, timeout)
+            return self._token
         finally:
             self.stop()
 
@@ -362,16 +422,12 @@ class OAuthServer:
             timeout: Maximum seconds to wait.
 
         Returns:
-            The authorization code, or None if timed out.
+            The authorization code, or None if timed out or authorization
+            failed (see the error property).
         """
         try:
-            loop = asyncio.get_running_loop()
-            got_code = await loop.run_in_executor(
-                None, lambda: self._code_event.wait(timeout=timeout)
-            )
-            if got_code:
-                return self._code
-            return None
+            await self._wait(self._code_event, timeout)
+            return self._code
         finally:
             self.stop()
 
