@@ -27,13 +27,15 @@ from PySide6.QtWidgets import (
 
 from ....core.autostart import is_autostart_enabled, set_autostart
 from ....core.models import Channel, Livestream, StreamPlatform, UIStyle
+from .form_utils import note_label, row_widget, set_row_enabled
 
 if TYPE_CHECKING:
     from .dialog import PreferencesDialog
 
 logger = logging.getLogger(__name__)
 
-# UI style configurations
+# UI style configurations. The names are the ones the main window's row
+# density button shows in its tooltip, so the two screens agree.
 UI_STYLES = {
     UIStyle.DEFAULT: {
         "name": "Default",
@@ -98,8 +100,22 @@ class GeneralTab(QScrollArea):
 
         self.background_cb = QCheckBox("Run in background when closed")
         self.background_cb.setChecked(self.app.settings.close_to_tray)
+        self.background_cb.setToolTip(
+            "Closing the window minimizes it instead of quitting, so you still get "
+            "notifications.\nQuit with File > Quit (Ctrl+Q) or from the tray icon."
+        )
         self.background_cb.stateChanged.connect(self._on_background_changed)
         startup_layout.addRow(self.background_cb)
+
+        # Closing only keeps the app running when there is a tray icon to
+        # bring it back from; without one the option does nothing.
+        self.background_note = note_label(
+            "No system tray available, so closing the window always quits."
+        )
+        startup_layout.addRow(self.background_note)
+        has_tray = bool(getattr(self.app, "tray_icon", None))
+        self.background_cb.setEnabled(has_tray)
+        self.background_note.setVisible(not has_tray)
 
         layout.addWidget(startup_group)
 
@@ -125,7 +141,11 @@ class GeneralTab(QScrollArea):
         self.emote_cache_spin.setSuffix(" MB")
         self.emote_cache_spin.setValue(self.app.settings.emote_cache_mb)
         self.emote_cache_spin.valueChanged.connect(self._on_emote_cache_changed)
-        storage_layout.addRow("Emote cache size:", self.emote_cache_spin)
+        self.emote_cache_spin.setToolTip(
+            "How much disk space downloaded emote images may use. "
+            "The oldest are deleted when the limit is reached."
+        )
+        storage_layout.addRow("Emote disk cache limit:", self.emote_cache_spin)
 
         layout.addWidget(storage_group)
 
@@ -166,8 +186,8 @@ class GeneralTab(QScrollArea):
 
         layout.addWidget(logging_group)
 
-        # UI Style group
-        style_group = QGroupBox("UI Style")
+        # Stream list appearance group
+        style_group = QGroupBox("Channel List")
         style_layout = QFormLayout(style_group)
 
         self.style_combo = QComboBox()
@@ -175,9 +195,17 @@ class GeneralTab(QScrollArea):
             self.style_combo.addItem(str(style["name"]), style_enum)
         self.style_combo.setCurrentIndex(self.app.settings.ui_style.value)
         self.style_combo.currentIndexChanged.connect(self._on_style_changed)
-        style_layout.addRow("UI Style:", self.style_combo)
+        self.style_combo.setToolTip(
+            "How much room each channel takes in the list.\n"
+            "Default shows the stream title on a second line; the compact "
+            "settings use smaller rows."
+        )
+        style_layout.addRow("Row density:", self.style_combo)
 
-        self.platform_colors_cb = QCheckBox("Platform colors")
+        self.platform_colors_cb = QCheckBox("Color channel names by platform")
+        self.platform_colors_cb.setToolTip(
+            "Draw each channel's name and platform letter in its platform's color"
+        )
         self.platform_colors_cb.setChecked(self.app.settings.platform_colors)
         self.platform_colors_cb.stateChanged.connect(self._on_platform_colors_changed)
         style_layout.addRow(self.platform_colors_cb)
@@ -187,13 +215,19 @@ class GeneralTab(QScrollArea):
         # Notifications group
         notif_group = QGroupBox("Notifications")
         notif_layout = QFormLayout(notif_group)
+        self._notif_layout = notif_layout
 
         self.notif_enabled_cb = QCheckBox("Enable notifications")
+        self.notif_enabled_cb.setToolTip(
+            "Show a desktop notification when a channel you follow goes live.\n"
+            "Raid and @mention notifications have their own switches below."
+        )
         self.notif_enabled_cb.setChecked(self.app.settings.notifications.enabled)
         self.notif_enabled_cb.stateChanged.connect(self._on_notif_changed)
         notif_layout.addRow(self.notif_enabled_cb)
 
         self.notif_sound_cb = QCheckBox("Play sound for channels going live")
+        self.notif_sound_cb.setToolTip("The same sound is played with raid notifications")
         self.notif_sound_cb.setChecked(self.app.settings.notifications.sound_enabled)
         self.notif_sound_cb.stateChanged.connect(self._on_notif_changed)
         notif_layout.addRow(self.notif_sound_cb)
@@ -212,7 +246,15 @@ class GeneralTab(QScrollArea):
                 self.notif_backend_combo.setCurrentIndex(i)
                 break
         self.notif_backend_combo.currentIndexChanged.connect(self._on_notif_backend_changed)
-        notif_layout.addRow("Backend:", self.notif_backend_combo)
+        self.notif_backend_combo.setToolTip(
+            "Leave on Auto unless notifications don't appear.\n"
+            "Auto uses notify-send when it is installed and D-Bus otherwise."
+        )
+        notif_layout.addRow("Send notifications via:", self.notif_backend_combo)
+        if IS_WINDOWS:
+            # Both remaining choices mean the same thing on Windows (native
+            # toasts), so there is nothing to choose.
+            notif_layout.setRowVisible(self.notif_backend_combo, False)
 
         # Custom sound
         self.notif_sound_path = QLineEdit()
@@ -224,7 +266,8 @@ class GeneralTab(QScrollArea):
         sound_row = QHBoxLayout()
         sound_row.addWidget(self.notif_sound_path)
         sound_row.addWidget(sound_browse_btn)
-        notif_layout.addRow("Custom sound:", sound_row)
+        self.notif_sound_row = row_widget(sound_row)
+        notif_layout.addRow("Custom sound:", self.notif_sound_row)
 
         # Urgency
         self.notif_urgency_combo = QComboBox()
@@ -237,6 +280,11 @@ class GeneralTab(QScrollArea):
                 self.notif_urgency_combo.setCurrentIndex(i)
                 break
         self.notif_urgency_combo.currentIndexChanged.connect(self._on_notif_changed)
+        self.notif_urgency_combo.setToolTip(
+            "How important the desktop should treat these notifications.\n"
+            "Many desktops keep Critical ones on screen until you dismiss them and show "
+            "them during do-not-disturb; Low ones may go straight to the history."
+        )
         notif_layout.addRow("Urgency:", self.notif_urgency_combo)
 
         # Timeout
@@ -246,6 +294,10 @@ class GeneralTab(QScrollArea):
         self.notif_timeout_spin.setSpecialValueText("System default")
         self.notif_timeout_spin.setValue(self.app.settings.notifications.timeout_seconds)
         self.notif_timeout_spin.valueChanged.connect(self._on_notif_changed)
+        self.notif_timeout_spin.setToolTip(
+            "How long a notification stays on screen.\n"
+            "System default lets the desktop decide; some desktops ignore this setting."
+        )
         notif_layout.addRow("Timeout:", self.notif_timeout_spin)
 
         # Platform filter
@@ -268,7 +320,9 @@ class GeneralTab(QScrollArea):
         platform_row.addWidget(self.notif_kick_cb)
         platform_row.addWidget(self.notif_chaturbate_cb)
         platform_row.addStretch()
-        notif_layout.addRow("Platforms:", platform_row)
+        self.notif_platform_row = row_widget(platform_row)
+        self.notif_platform_row.setToolTip("Which platforms' channels notify you when they go live")
+        notif_layout.addRow("Platforms:", self.notif_platform_row)
 
         # Quiet hours
         self.notif_quiet_cb = QCheckBox("Enable quiet hours")
@@ -296,10 +350,11 @@ class GeneralTab(QScrollArea):
         quiet_row.addWidget(QLabel("To:"))
         quiet_row.addWidget(self.notif_quiet_end)
         quiet_row.addStretch()
-        notif_layout.addRow("Quiet hours:", quiet_row)
+        self.notif_quiet_row = row_widget(quiet_row)
+        notif_layout.addRow("Quiet hours:", self.notif_quiet_row)
 
         # Raid notifications
-        self.notif_raid_cb = QCheckBox("Raid notifications (chat channels)")
+        self.notif_raid_cb = QCheckBox("Notify about raids in channels whose chat is open")
         self.notif_raid_cb.setChecked(self.app.settings.notifications.raid_notifications_enabled)
         self.notif_raid_cb.stateChanged.connect(self._on_notif_changed)
         notif_layout.addRow(self.notif_raid_cb)
@@ -324,12 +379,16 @@ class GeneralTab(QScrollArea):
         mention_sound_row = QHBoxLayout()
         mention_sound_row.addWidget(self.notif_mention_sound_path)
         mention_sound_row.addWidget(mention_sound_browse_btn)
-        notif_layout.addRow("Mention sound:", mention_sound_row)
+        self.notif_mention_sound_row = row_widget(mention_sound_row)
+        notif_layout.addRow("Mention sound:", self.notif_mention_sound_row)
 
-        # Test notification buttons
-        self.test_live_btn = QPushButton("Test Live Sound")
+        # Test notification buttons. Both send a real notification with its
+        # sound, whatever the switches above say.
+        self.test_live_btn = QPushButton("Send test notification")
+        self.test_live_btn.setToolTip('Show a sample "now live" notification and play its sound')
         self.test_live_btn.clicked.connect(self._on_test_notification)
-        self.test_mention_btn = QPushButton("Test Mention Sound")
+        self.test_mention_btn = QPushButton("Send test mention notification")
+        self.test_mention_btn.setToolTip("Show a sample @mention notification and play its sound")
         self.test_mention_btn.clicked.connect(self._on_test_mention_notification)
         test_row = QHBoxLayout()
         test_row.addWidget(self.test_live_btn)
@@ -368,7 +427,8 @@ class GeneralTab(QScrollArea):
         self.show_play_cb.stateChanged.connect(self._on_channel_icons_changed)
         icons_layout.addRow(self.show_play_cb)
 
-        self.show_favorite_cb = QCheckBox("Show favorite button")
+        # One setting hides both the star and the auto-play "A" beside it.
+        self.show_favorite_cb = QCheckBox("Show favorite and auto-play buttons")
         self.show_favorite_cb.setChecked(self.app.settings.channel_icons.show_favorite)
         self.show_favorite_cb.stateChanged.connect(self._on_channel_icons_changed)
         icons_layout.addRow(self.show_favorite_cb)
@@ -391,6 +451,33 @@ class GeneralTab(QScrollArea):
 
         layout.addStretch()
         self.setWidget(widget)
+        self._update_dependents()
+
+    def _update_dependents(self) -> None:
+        """Disable every notification control that has nothing to act on.
+
+        "Enable notifications" covers only the "now live" kind. Raid and
+        @mention notifications have their own switches and are delivered the
+        same way, so the delivery settings stay usable while any kind is on.
+        """
+        form = self._notif_layout
+        live = self.notif_enabled_cb.isChecked()
+        raids = self.notif_raid_cb.isChecked()
+        mentions = self.notif_mention_cb.isChecked()
+        any_kind = live or raids or mentions
+
+        set_row_enabled(form, self.notif_platform_row, live)
+        # Raid notifications play the "going live" sound too.
+        self.notif_sound_cb.setEnabled(live or raids)
+        set_row_enabled(
+            form, self.notif_sound_row, (live or raids) and self.notif_sound_cb.isChecked()
+        )
+        set_row_enabled(form, self.notif_backend_combo, any_kind)
+        set_row_enabled(form, self.notif_urgency_combo, any_kind)
+        set_row_enabled(form, self.notif_timeout_spin, any_kind)
+        self.notif_quiet_cb.setEnabled(any_kind)
+        set_row_enabled(form, self.notif_quiet_row, any_kind and self.notif_quiet_cb.isChecked())
+        set_row_enabled(form, self.notif_mention_sound_row, mentions)
 
     # --- Callbacks ---
 
@@ -417,6 +504,7 @@ class GeneralTab(QScrollArea):
     def _on_notif_changed(self) -> None:
         if self._loading:
             return
+        self._update_dependents()
         notif = self.app.settings.notifications
         notif.enabled = self.notif_enabled_cb.isChecked()
         notif.sound_enabled = self.notif_sound_cb.isChecked()
