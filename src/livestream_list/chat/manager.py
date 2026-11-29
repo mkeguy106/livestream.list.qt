@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 
 from ..core.models import Livestream, StreamPlatform
 from ..core.settings import ChatLoggingSettings, Settings
@@ -42,6 +43,12 @@ MAX_RECENT_CHANNELS = 30
 MESSAGE_FLUSH_INTERVAL_MS = 50
 MAX_MESSAGES_PER_FLUSH = 200
 MAX_PENDING_MESSAGES = 5000
+# Longest disconnect_all() waits, in total, for the manager's threads to finish.
+# Every worker is asked to stop first and they wind down in parallel, so this is
+# only reached when one is stuck.
+SHUTDOWN_TIMEOUT = 5.0  # seconds
+
+NOT_CONNECTED_ERROR = "Cannot send: chat is not connected."
 
 
 class ChatManager(QObject):
@@ -94,6 +101,10 @@ class ChatManager(QObject):
     badge_map_ready = Signal(str)  # channel_key
     # Emitted when settings were modified and need saving
     settings_changed = Signal()
+    # Internal: the outcome of a send, reported from the connection's worker
+    # thread and delivered on the manager's thread.
+    _send_succeeded = Signal(str, object)  # channel_key, local echo ChatMessage or None
+    _send_failed = Signal(str, str)  # channel_key, error message
 
     def __init__(self, settings: Settings, monitor: Any = None, parent: QObject | None = None):
         super().__init__(parent)
@@ -181,6 +192,9 @@ class ChatManager(QObject):
         self._ensure_global_emotes()
         self._ensure_user_emotes()
         self._ensure_whisper_listener()
+
+        self._send_succeeded.connect(self._on_send_succeeded)
+        self._send_failed.connect(self.chat_error)
 
         # Listen for streams coming online to trigger immediate reconnect
         if self._monitor:
@@ -306,6 +320,8 @@ class ChatManager(QObject):
         connection.room_state_changed.connect(
             lambda state, key=channel_key: self.room_state_changed.emit(key, state)
         )
+        # e.g. Kick refreshed its tokens: have them written to disk
+        connection.settings_changed.connect(self.settings_changed)
         # Track broadcaster ID for Twitch hype train subscriptions
         if livestream.channel.platform == StreamPlatform.TWITCH:
             connection.broadcaster_id_resolved.connect(
@@ -355,7 +371,8 @@ class ChatManager(QObject):
             if worker:
                 worker.stop()
                 worker.wait(500)
-            self._disconnect_connection_signals(key)
+            connection = self._disconnect_connection_signals(key)
+            self._retire(worker, connection)
             self._start_connection(key, self._livestreams[key])
 
         if post_reconnect:
@@ -394,6 +411,19 @@ class ChatManager(QObject):
 
     def close_chat(self, channel_key: str) -> None:
         """Close a chat connection."""
+        self._close_chat(channel_key, wait_ms=500)
+
+    def _close_chat(self, channel_key: str, wait_ms: int) -> None:
+        """Close a chat, giving its threads up to ``wait_ms`` each to finish."""
+        # The banner fetches are only of use to an open tab
+        for one_shot in (
+            self._socials_fetch_workers.pop(channel_key, None),
+            self._sub_anniversary_workers.pop(channel_key, None),
+        ):
+            if one_shot:
+                one_shot.stop()
+                self._retire(one_shot)
+
         # YouTube web embed channels have no native connection
         if channel_key in self._web_chat_keys:
             self._web_chat_keys.discard(channel_key)
@@ -404,12 +434,16 @@ class ChatManager(QObject):
         worker = self._workers.pop(channel_key, None)
         if worker:
             worker.stop()
-            worker.wait(500)
+            worker.wait(wait_ms)
 
         # Disconnect signals to break reference cycles before removing connection
-        self._disconnect_connection_signals(channel_key)
+        connection = self._disconnect_connection_signals(channel_key)
+        self._retire(worker, connection)
 
         self._livestreams.pop(channel_key, None)
+        # Messages still queued for the tab have nowhere to go, and processing
+        # them would rebuild the per-channel state dropped below.
+        self._pending_messages.pop(channel_key, None)
 
         # Unsubscribe from hype train events
         self._twitch_broadcaster_ids.pop(channel_key, None)
@@ -419,13 +453,40 @@ class ChatManager(QObject):
         # Clean up emote fetch worker and clear emote cache timestamps
         # so reopening the chat fetches fresh emotes
         fetch_worker = self._emote_fetch_workers.pop(channel_key, None)
-        if fetch_worker and fetch_worker.isRunning():
-            fetch_worker.wait(500)
+        if fetch_worker:
+            fetch_worker.stop()
+            if fetch_worker.isRunning():
+                fetch_worker.wait(wait_ms)
+            self._retire(fetch_worker)
         self._channel_emotes_fetched_at.pop(channel_key, None)
         self._channel_emote_maps.pop(channel_key, None)
         self._resolved_emote_maps.pop(channel_key, None)
+        # Badge data is per channel too (one ImageSet per badge); without this
+        # it piled up for every channel ever opened.
+        self._badge_url_map.pop(channel_key, None)
+        self._badge_image_sets.pop(channel_key, None)
+        self._badges_fetched_at.pop(channel_key, None)
+        self._queued_badge_urls.pop(channel_key, None)
 
         self.chat_closed.emit(channel_key)
+
+    @staticmethod
+    def _retire(thread: QThread | None, *used_by_thread: QObject | None) -> None:
+        """Delete a worker thread, and objects only it uses, once it has finished.
+
+        They are children of the manager, so without this every closed chat and
+        every re-login left a worker and a connection behind for the session.
+        Deleting has to wait for the thread: destroying a running QThread aborts.
+        """
+        doomed = [obj for obj in (thread, *used_by_thread) if obj is not None]
+        if thread is not None:
+            for obj in doomed:
+                thread.finished.connect(obj.deleteLater)
+            if thread.isRunning():
+                return
+        # Never started or already finished, so finished will not fire (again)
+        for obj in doomed:
+            obj.deleteLater()
 
     def on_refresh_complete(self, livestreams: list[Livestream] | None = None) -> None:
         """Handle refresh complete to keep emotes fresh."""
@@ -452,34 +513,28 @@ class ChatManager(QObject):
         reply_parent_text: str = "",
     ) -> None:
         """Send a message to a channel's chat."""
+        # The widget has already cleared its input, so every way out of here
+        # that does not send must tell the user, or the message just vanishes.
         connection = self._connections.get(channel_key)
         if not connection or not connection.is_connected:
             logger.warning(f"Cannot send message: not connected to {channel_key}")
+            self.chat_error.emit(channel_key, NOT_CONNECTED_ERROR)
             return
 
         worker = self._workers.get(channel_key)
-        if not worker or not worker._loop:
+        loop = worker._loop if worker else None
+        if not worker or not loop:
             logger.warning(
                 f"Cannot send message: no worker/loop for {channel_key} "
-                f"(worker={worker is not None}, loop={getattr(worker, '_loop', None) is not None})"
+                f"(worker={worker is not None}, loop={loop is not None})"
             )
+            self.chat_error.emit(channel_key, NOT_CONNECTED_ERROR)
             return
-
-        future = asyncio.run_coroutine_threadsafe(
-            connection.send_message(text, reply_to_msg_id), worker._loop
-        )
-
-        def _on_send_done(f: concurrent.futures.Future[bool]) -> None:
-            try:
-                f.result()
-            except Exception as e:
-                logger.error(f"YouTube send_message future error: {e}", exc_info=True)
-
-        future.add_done_callback(_on_send_done)
 
         # Local echo: Twitch IRC doesn't echo your own messages back.
         # Kick echoes via Pusher websocket, YouTube echoes via pytchat poll.
         # Only add local echo for Twitch to avoid duplicates.
+        local_msg: ChatMessage | None = None
         livestream = self._livestreams.get(channel_key)
         if livestream and livestream.channel.platform not in (
             StreamPlatform.KICK,
@@ -508,6 +563,43 @@ class ChatManager(QObject):
                 reply_parent_display_name=reply_parent_display_name,
                 reply_parent_text=reply_parent_text,
             )
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                connection.send_message(text, reply_to_msg_id), loop
+            )
+        except RuntimeError:
+            # The worker's loop closed between the check above and here
+            self.chat_error.emit(channel_key, NOT_CONNECTED_ERROR)
+            return
+        future.add_done_callback(lambda f: self._on_send_done(channel_key, local_msg, f))
+
+    def _on_send_done(
+        self,
+        channel_key: str,
+        local_msg: ChatMessage | None,
+        future: concurrent.futures.Future[bool],
+    ) -> None:
+        """Report how a send went. Runs on the connection's worker thread."""
+        if future.cancelled():
+            # The worker was stopped (tab closing, re-login) before the send ran
+            self._send_failed.emit(channel_key, NOT_CONNECTED_ERROR)
+            return
+        try:
+            sent = future.result()
+        except Exception as e:
+            logger.error(f"send_message error for {channel_key}: {e}", exc_info=True)
+            self._send_failed.emit(channel_key, f"Failed to send message: {e}")
+            return
+        # A connection that returns False has already said why through its error
+        # signal. The echo is only shown for a message that actually went out:
+        # shown unconditionally, it made a dropped message look sent.
+        if sent:
+            self._send_succeeded.emit(channel_key, local_msg)
+
+    def _on_send_succeeded(self, channel_key: str, local_msg: object) -> None:
+        """Show the local echo for a message that was sent."""
+        if isinstance(local_msg, ChatMessage):
             # Route through _on_messages_received for emote matching
             self._on_messages_received(channel_key, [local_msg])
 
@@ -519,9 +611,10 @@ class ChatManager(QObject):
 
     def _on_eventsub_whisper(self, message: ChatMessage) -> None:
         """Handle incoming whisper from EventSub worker — forward to UI."""
+        # Whispers are private: log who and how much, never what was said
         logger.info(
-            f"Whisper received from {message.user.display_name} "
-            f"(id={message.user.id}): {message.text[:50]}"
+            f"Whisper {message.id} received from user id={message.user.id} "
+            f"({len(message.text)} chars)"
         )
         # Persist to local storage
         from .whisper_store import save_whisper
@@ -543,7 +636,7 @@ class ChatManager(QObject):
         Uses an active Twitch connection if available, otherwise sends
         directly via a background thread using the stored token.
         """
-        logger.info(f"send_whisper: to={to_display_name} (id={to_user_id}), text={text[:50]!r}")
+        logger.info(f"send_whisper: to user id={to_user_id} ({len(text)} chars)")
 
         # Try to use an active Twitch connection (has event loop already)
         connection = None
@@ -690,21 +783,47 @@ class ChatManager(QObject):
         self._hype_train_worker.start()
         logger.info("Started HypeTrainEventSub listener")
 
-    def _stop_hype_train_listener(self) -> None:
-        """Stop the hype train EventSub listener."""
-        if self._hype_train_worker:
-            self._hype_train_worker.stop()
-            self._hype_train_worker.wait(2000)
-            self._hype_train_worker = None
-        self._twitch_broadcaster_ids.clear()
+    def _owned_threads(self) -> list[QThread]:
+        """Every worker thread parented to the manager, tracked in a dict or not."""
+        return self.findChildren(QThread, options=Qt.FindChildOption.FindDirectChildrenOnly)
+
+    def _stop_and_wait_for_threads(self, threads: list[QThread], timeout: float) -> list[QThread]:
+        """Stop the given threads and wait for them; returns those still running.
+
+        All of them are told to stop before any is waited on, so they wind down
+        in parallel and ``timeout`` bounds the total, not each thread.
+        """
+        for thread in threads:
+            stop = getattr(thread, "stop", None)
+            if thread.isRunning() and callable(stop):
+                stop()
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            thread.wait(remaining_ms)
+        return [thread for thread in threads if thread.isRunning()]
 
     def disconnect_all(self) -> None:
-        """Disconnect all active chat connections."""
+        """Disconnect all active chat connections and stop every worker thread.
+
+        Called at quit, just before the manager's QObject tree is destroyed.
+        Any QThread still running at that point aborts the process, so this
+        covers all of them: chat and EventSub workers, emote, badge, socials and
+        anniversary fetches, standalone whisper sends, and workers that
+        close_chat() or a re-login stopped but did not wait out.
+        """
+        threads = self._owned_threads()
         for key in list(self._workers.keys()):
-            self.close_chat(key)
+            self._close_chat(key, wait_ms=0)
         self._message_flush_timer.stop()
-        self._stop_whisper_listener()
-        self._stop_hype_train_listener()
+        for thread in self._stop_and_wait_for_threads(threads, SHUTDOWN_TIMEOUT):
+            # Stuck in something that cannot be cancelled. It is left alone:
+            # QThread.terminate() can kill a thread while it holds (or waits
+            # for) the interpreter lock, which would hang the quit for good.
+            logger.warning(f"{type(thread).__name__} did not stop within {SHUTDOWN_TIMEOUT:.0f}s")
+        self._whisper_worker = None
+        self._hype_train_worker = None
+        self._twitch_broadcaster_ids.clear()
         # Flush chat logs on shutdown
         self._chat_log_writer.flush_all()
         self._chat_log_flush_timer.stop()
@@ -802,6 +921,8 @@ class ChatManager(QObject):
         """Enqueue incoming messages for throttled processing."""
         if not messages:
             return
+        if channel_key not in self._connections:
+            return  # a batch that was already in flight when the chat was closed
         pending = self._pending_messages.setdefault(channel_key, [])
         for msg in messages:
             if isinstance(msg, ChatMessage):
@@ -881,12 +1002,16 @@ class ChatManager(QObject):
             self.emote_map_updated.emit(channel_key)
 
         # Detect @mentions of our username
-        nick_variants = self._get_our_nick_variants(channel_key)
+        nick_variants = [v for v in self._get_our_nick_variants(channel_key) if v]
         if nick_variants:
-            mention_patterns = [f"@{v}" for v in nick_variants]
+            # The name must end at the mention: a plain substring test made
+            # "@joey123" a mention of "joe".
+            mention_re = re.compile(
+                "@(?:" + "|".join(re.escape(v) for v in nick_variants) + r")(?!\w)"
+            )
             for msg in messages:
                 text_lower = msg.text.lower()
-                if any(p in text_lower for p in mention_patterns):
+                if mention_re.search(text_lower):
                     msg.is_mention = True
                     # Emit mention signal (skip our own messages)
                     sender = msg.user.name.lower()
@@ -1232,6 +1357,8 @@ class ChatManager(QObject):
 
     def _on_emotes_fetched(self, channel_key: str, emotes: list[Any]) -> None:
         """Handle fetched emote list - add to map (images load on-demand when rendered)."""
+        if channel_key not in self._livestreams:
+            return  # the chat was closed while the fetch was in flight
         channel_map = self._channel_emote_maps.setdefault(channel_key, {})
         for emote in emotes:
             if not isinstance(emote, ChatEmote):
@@ -1304,6 +1431,8 @@ class ChatManager(QObject):
 
         badge_map: {badge_id: (image_url, title)}
         """
+        if channel_key not in self._livestreams:
+            return  # the chat was closed while the fetch was in flight
         channel_badges = self._badge_url_map.setdefault(channel_key, {})
         channel_badges.update(badge_map)
         self._badges_fetched_at[channel_key] = time.monotonic()
@@ -1494,11 +1623,11 @@ class ChatManager(QObject):
             kwargs["video_id"] = livestream.video_id
         return kwargs
 
-    def _disconnect_connection_signals(self, channel_key: str) -> None:
-        """Disconnect signals from a connection to break reference cycles.
+    def _disconnect_connection_signals(self, channel_key: str) -> BaseChatConnection | None:
+        """Remove a connection from the dict and disconnect its signals.
 
-        This should be called before removing a connection from the dict
-        to prevent memory leaks from signal connections.
+        Disconnecting breaks the reference cycles that would otherwise leak the
+        connection. Returns the removed connection, if there was one.
         """
         connection = self._connections.pop(channel_key, None)
         if connection:
@@ -1509,6 +1638,8 @@ class ChatManager(QObject):
                 connection.connected.disconnect()
                 connection.disconnected.disconnect()
                 connection.room_state_changed.disconnect()
+                connection.settings_changed.disconnect()
             except (RuntimeError, TypeError):
                 # Signal may already be disconnected
                 pass
+        return connection
