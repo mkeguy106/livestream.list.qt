@@ -387,6 +387,7 @@ class PlaybackTab(QScrollArea):
         self.app.settings.streamlink.additional_args = self.sl_args_edit.text()
         self.app.settings.streamlink.player = self.player_path_edit.text()
         self.app.settings.streamlink.player_args = self.player_args_edit.text()
+        turbo_was_on = self.app.settings.streamlink.twitch_turbo
         self.app.settings.streamlink.twitch_turbo = self.twitch_turbo_cb.isChecked()
         self.app.settings.streamlink.show_console = self.show_console_cb.isChecked()
         self.app.settings.streamlink.auto_close_console = self.auto_close_console_cb.isChecked()
@@ -395,6 +396,10 @@ class PlaybackTab(QScrollArea):
         self.app.settings.streamlink.preview_on_hover = self.preview_hover_cb.isChecked()
         self.app.settings.streamlink.preview_audio = self.preview_audio_cb.isChecked()
         self.app.save_settings()
+        if self.app.settings.streamlink.twitch_turbo and not turbo_was_on:
+            # The option does nothing without the browser's Twitch cookie,
+            # which is otherwise only looked for at startup and at login.
+            self.app.refresh_twitch_browser_token()
 
     def _on_browse_record_directory(self) -> None:
         directory = QFileDialog.getExistingDirectory(

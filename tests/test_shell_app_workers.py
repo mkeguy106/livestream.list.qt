@@ -423,6 +423,54 @@ def test_auto_play_that_cannot_start_says_why_and_does_not_claim_to_play(qapp):
     assert statuses == [f"Could not play Somebody: {_FailingLauncher.last_error}"]
 
 
+class _SlowLauncher:
+    last_error = ""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.launched_on: list[bool] = []  # True when off the calling thread
+
+    def launch(self, livestream):
+        self.launched_on.append(threading.current_thread() is not threading.main_thread())
+        self.release.wait(5)
+        return None
+
+    def is_playing(self, key):
+        return False
+
+
+class _AutoPlayShell(_LaunchShell):
+    stream_online = Signal(object)
+    open_stream_requested = Signal(object)
+    notification_bridge = None
+    _on_stream_online = Application._on_stream_online
+    _auto_launch = Application._auto_launch
+
+
+def test_auto_play_does_not_hold_up_the_refresh_that_found_the_stream(qapp):
+    # The online callback runs on the refresh worker's event loop while other
+    # platforms are still being asked. Launching there blocked the loop for
+    # as long as the launch took, and those requests timed out.
+    shell = _AutoPlayShell(FakeMonitor())
+    shell.streamlink = _SlowLauncher()
+    shell.settings.streamlink.auto_play_enabled = True
+    shown: list[object] = []
+    shell.open_stream_requested.connect(shown.append)
+    channel = SimpleNamespace(display_name="Somebody", channel_id="somebody", auto_launch=True)
+    livestream = SimpleNamespace(
+        channel=channel, stream_key="twitch:somebody", display_name="Somebody"
+    )
+
+    shell._on_stream_online(livestream)  # returns while the launch is still blocked
+
+    pump_until(lambda: shell.streamlink.launched_on)
+    assert shell.streamlink.launched_on == [True]
+    assert shown == []
+    shell.streamlink.release.set()
+    pump_until(lambda: shown)
+    assert shown == [livestream]
+
+
 def test_manual_refresh_during_a_refresh_runs_one_more_afterwards(shell):
     # It used to answer "Ready" at once and do nothing, so channels imported
     # or restored during a refresh waited for the next timer tick.
@@ -536,8 +584,9 @@ def extractor(monkeypatch):
     return calls
 
 
-def test_browser_cookies_are_not_read_when_turbo_is_off(shell, extractor):
+def test_browser_cookies_are_not_read_when_nothing_uses_them(shell, extractor):
     shell.settings.streamlink.twitch_turbo = False
+    shell.settings.chat.builtin.show_sub_anniversary_banner = False
     shell.settings.twitch.access_token = "oauth"
 
     shell.refresh_twitch_browser_token()
@@ -545,6 +594,20 @@ def test_browser_cookies_are_not_read_when_turbo_is_off(shell, extractor):
 
     assert extractor == []
     assert shell._twitch_token_lookup_running is False
+
+
+def test_browser_cookie_is_looked_up_for_the_sub_anniversary_banner(shell, extractor):
+    # The banner asks Twitch with the same cookie. With the lookup tied to
+    # the Turbo option alone, the banner never appeared for anyone who had
+    # that option off.
+    shell.settings.streamlink.twitch_turbo = False
+    shell.settings.chat.builtin.show_sub_anniversary_banner = True
+    shell.settings.twitch.access_token = "oauth"
+
+    shell.refresh_twitch_browser_token()
+    pump_until(lambda: shell.settings.twitch.browser_auth_token)
+
+    assert extractor == [True]
 
 
 def test_browser_cookies_are_not_read_without_a_twitch_login(shell, extractor):

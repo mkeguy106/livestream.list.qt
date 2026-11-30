@@ -196,6 +196,19 @@ def test_offline_before_the_first_check_does_not_claim_to_know(boxes):
     assert "checking" in window.status_label.text().lower()
 
 
+def test_going_live_does_not_wipe_out_why_auto_play_failed(boxes):
+    app = make_app(live=(0,))
+    window = show(app)
+    window.set_status("Could not play Chan0: Streamlink was not found.")
+
+    window._on_stream_online(live(app))
+    assert window.status_label.text() == "Could not play Chan0: Streamlink was not found."
+
+    window.set_status("Ready")
+    window._on_stream_online(live(app))
+    assert window.status_label.text() == "Chan0 is live!"
+
+
 def test_successful_launch_ends_on_playing(boxes):
     app = make_app(live=(0,))
     app.streamlink.process = FakeProcess()

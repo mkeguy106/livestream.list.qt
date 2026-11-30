@@ -541,14 +541,20 @@ class Application(QApplication):
         """Look for the Twitch session cookie in the user's browsers, in the background.
 
         The cookie is only used to pass Twitch Turbo/subscriber status to
-        streamlink, so nothing is read unless that option is on. The lookup
+        streamlink and to ask Twitch about a sub anniversary, so nothing is
+        read unless one of those options is on. The lookup
         decrypts whole browser cookie stores, can raise a keyring unlock
         prompt and (in Flatpak) runs a host command with a 15 s timeout, so
         it must never run on the GUI thread; it used to run there on every
         launch. The launcher asks for the token at launch time, so a late
         result is picked up by the next stream that is played.
         """
-        if not self.settings.streamlink.twitch_turbo:
+        wanted = (
+            self.settings.streamlink.twitch_turbo
+            # The chat's sub-anniversary banner asks Twitch with the same cookie
+            or self.settings.chat.builtin.show_sub_anniversary_banner
+        )
+        if not wanted:
             return
         if not self.settings.twitch.access_token or self.settings.twitch.browser_auth_token:
             return
@@ -775,11 +781,28 @@ class Application(QApplication):
         ):
             if not self.streamlink.is_playing(livestream.stream_key):
                 logger.info("Auto-launching %s", livestream.display_name)
-                self._launch_stream(livestream)
-                self.open_stream_requested.emit(livestream)
+                # On its own thread. This runs on the refresh worker's event
+                # loop while other platforms' requests are still in flight,
+                # and a launch can block for seconds (checking the programs
+                # are there, yt-dlp resolving a URL): long enough to time
+                # those requests out.
+                threading.Thread(
+                    target=self._auto_launch, args=(livestream,), daemon=True, name="auto-play"
+                ).start()
 
         # Emit signal for UI update
         self.stream_online.emit(livestream)
+
+    def _auto_launch(self, livestream: Livestream) -> None:
+        """Start an auto-play launch and have the list show it (auto-play thread)."""
+        try:
+            self._launch_stream(livestream)
+        except Exception:
+            logger.error("Auto-play of %s failed", livestream.display_name, exc_info=True)
+        try:
+            self.open_stream_requested.emit(livestream)
+        except RuntimeError:
+            pass  # The application object is gone; we are shutting down
 
     def _on_notification_watch_clicked(self, livestream: Livestream) -> None:
         """Handle Watch button click from notification.

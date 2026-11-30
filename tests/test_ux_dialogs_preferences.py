@@ -540,6 +540,24 @@ def test_long_arguments_show_their_start(prefs: PreferencesDialog) -> None:
     assert tab.sl_args_edit.cursorPosition() == 0
 
 
+def test_turning_the_turbo_option_on_looks_for_the_cookie_now(
+    prefs: PreferencesDialog, app: FakeApp
+) -> None:
+    # The cookie is otherwise only looked for at startup and at login, so
+    # ticking the box did nothing until the app was restarted.
+    tab = prefs.playback_tab
+    tab.update_twitch_turbo_state(True)
+    tab.twitch_turbo_cb.setChecked(False)
+    app.calls.clear()
+
+    tab.twitch_turbo_cb.setChecked(True)
+    assert app.calls.count("refresh_twitch_browser_token") == 1
+
+    # Any other change on the tab does not look again.
+    tab.show_console_cb.setChecked(not tab.show_console_cb.isChecked())
+    assert app.calls.count("refresh_twitch_browser_token") == 1
+
+
 def test_the_turbo_option_says_what_it_needs(prefs: PreferencesDialog, app: FakeApp) -> None:
     tab = prefs.playback_tab
 

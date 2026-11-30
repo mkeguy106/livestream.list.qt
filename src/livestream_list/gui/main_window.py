@@ -1349,7 +1349,11 @@ class MainWindow(QMainWindow):
 
     def _on_stream_online(self, livestream: Livestream) -> None:
         """Handle stream going online."""
-        self.set_status(f"{livestream.display_name} is live!")
+        # An auto-play that could not start has just said why, or is about to
+        # (it runs on its own thread); "is live!" must not wipe that out.
+        name = livestream.channel.display_name or livestream.channel.channel_id
+        if not self.status_label.text().startswith(f"Could not play {name}: "):
+            self.set_status(f"{livestream.display_name} is live!")
         self.refresh_stream_list()
 
     def _on_refresh_complete(self) -> None:
