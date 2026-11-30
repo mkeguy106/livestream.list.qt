@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from PySide6.QtCore import QByteArray
 
-from livestream_list.core.single_instance import SOCKET_NAME, SingleInstanceGuard
+from livestream_list.core.single_instance import SOCKET_NAME, SingleInstanceGuard, socket_name
 
 
 class TestSingleInstanceGuard:
@@ -19,7 +19,7 @@ class TestSingleInstanceGuard:
 
         guard = SingleInstanceGuard()
         assert guard.is_already_running() is False
-        mock_socket.connectToServer.assert_called_once_with(SOCKET_NAME)
+        mock_socket.connectToServer.assert_called_once_with(socket_name())
 
     @patch("livestream_list.core.single_instance.QLocalSocket")
     def test_already_running_when_connection_succeeds(

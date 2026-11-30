@@ -28,6 +28,8 @@ from PySide6.QtWidgets import (
 )
 
 from ....core.models import StreamPlatform
+from ..themed import set_tone
+from .form_utils import note_label, set_row_enabled
 
 if TYPE_CHECKING:
     from .dialog import PreferencesDialog
@@ -58,7 +60,7 @@ class ChatTab(QScrollArea):
         chat_group = QGroupBox("Chat")
         chat_layout = QFormLayout(chat_group)
 
-        self.chat_auto_cb = QCheckBox("Auto-open when launching stream")
+        self.chat_auto_cb = QCheckBox("Open chat when I play a stream")
         self.chat_auto_cb.setChecked(self.app.settings.chat.auto_open)
         self.chat_auto_cb.stateChanged.connect(self._on_chat_changed)
         chat_layout.addRow(self.chat_auto_cb)
@@ -106,6 +108,8 @@ class ChatTab(QScrollArea):
         self.new_window_cb.setChecked(self.app.settings.chat.new_window)
         self.new_window_cb.stateChanged.connect(self._on_chat_changed)
         client_layout.addRow(self.new_window_cb)
+        self.browser_combo.currentIndexChanged.connect(self._update_new_window_state)
+        self._update_new_window_state()
 
         layout.addWidget(client_group)
 
@@ -115,6 +119,7 @@ class ChatTab(QScrollArea):
 
         self.chat_font_spin = QSpinBox()
         self.chat_font_spin.setRange(4, 24)
+        self.chat_font_spin.setSuffix(" pt")
         self.chat_font_spin.setValue(self.app.settings.chat.builtin.font_size)
         self.chat_font_spin.valueChanged.connect(self._on_chat_changed)
         builtin_layout.addRow("Font size:", self.chat_font_spin)
@@ -132,7 +137,11 @@ class ChatTab(QScrollArea):
         self.scrollback_spin.setSuffix(" messages")
         self.scrollback_spin.setValue(self.app.settings.chat.builtin.max_messages)
         self.scrollback_spin.valueChanged.connect(self._on_chat_changed)
-        builtin_layout.addRow("Scrollback buffer:", self.scrollback_spin)
+        self.scrollback_spin.setToolTip(
+            "How far back you can scroll. Once a chat holds this many messages, "
+            "the oldest are dropped from the window."
+        )
+        builtin_layout.addRow("Messages kept per chat:", self.scrollback_spin)
 
         # Emote provider checkboxes
         emote_providers = self.app.settings.chat.builtin.emote_providers
@@ -163,6 +172,11 @@ class ChatTab(QScrollArea):
         current_fmt = self.app.settings.chat.builtin.timestamp_format
         self.chat_ts_format_combo.setCurrentIndex(1 if current_fmt == "12h" else 0)
         self.chat_ts_format_combo.currentIndexChanged.connect(self._on_chat_changed)
+        # The format only matters while timestamps are shown.
+        self.chat_ts_format_combo.setEnabled(self.chat_timestamps_cb.isChecked())
+        self.chat_timestamps_cb.stateChanged.connect(
+            lambda state: self.chat_ts_format_combo.setEnabled(bool(state))
+        )
 
         ts_row = QHBoxLayout()
         ts_row.addWidget(self.chat_timestamps_cb)
@@ -170,7 +184,12 @@ class ChatTab(QScrollArea):
         ts_row.addStretch()
         builtin_layout.addRow(ts_row)
 
-        self.chat_name_colors_cb = QCheckBox("Use platform name colors")
+        # Named as in the chat window's gear menu ("Show Name Colors").
+        self.chat_name_colors_cb = QCheckBox("Show name colors")
+        self.chat_name_colors_cb.setToolTip(
+            "Draw each chatter's name in the color they chose on the platform.\n"
+            "Off: every name uses the theme's text color."
+        )
         self.chat_name_colors_cb.setChecked(self.app.settings.chat.builtin.use_platform_name_colors)
         self.chat_name_colors_cb.stateChanged.connect(self._on_chat_changed)
         builtin_layout.addRow(self.chat_name_colors_cb)
@@ -204,7 +223,12 @@ class ChatTab(QScrollArea):
         self.chat_alt_rows_cb.stateChanged.connect(self._on_chat_changed)
         builtin_layout.addRow(self.chat_alt_rows_cb)
 
-        self.chat_metrics_cb = QCheckBox("Show metrics in status bar")
+        self.chat_metrics_cb = QCheckBox("Show diagnostics in the chat window's status bar")
+        self.chat_metrics_cb.setToolTip(
+            "Adds a line at the bottom of the chat window with emote cache counts, "
+            "disk cache use, emote downloads in progress and queued messages.\n"
+            "Useful when reporting a problem; not needed otherwise."
+        )
         self.chat_metrics_cb.setChecked(self.app.settings.chat.builtin.show_metrics)
         self.chat_metrics_cb.stateChanged.connect(self._on_chat_changed)
         builtin_layout.addRow(self.chat_metrics_cb)
@@ -261,7 +285,7 @@ class ChatTab(QScrollArea):
         self.keywords_group = QGroupBox("Highlight Keywords")
         kw_layout = QVBoxLayout(self.keywords_group)
         kw_info = QLabel("Messages containing these words will be highlighted (case-insensitive).")
-        kw_info.setStyleSheet("color: gray; font-style: italic;")
+        set_tone(kw_info, "hint", "font-style: italic;")
         kw_info.setWordWrap(True)
         kw_layout.addWidget(kw_info)
         self.kw_search = QLineEdit()
@@ -381,6 +405,7 @@ class ChatTab(QScrollArea):
         # Chat Logging group
         self.logging_group = QGroupBox("Chat Logging")
         log_layout = QFormLayout(self.logging_group)
+        self._log_layout = log_layout
         log_settings = self.app.settings.chat.logging
 
         self.log_enabled_cb = QCheckBox("Enable chat logging to disk")
@@ -396,14 +421,26 @@ class ChatTab(QScrollArea):
         log_layout.addRow("Max disk usage:", self.log_disk_spin)
 
         self.log_format_combo = QComboBox()
-        self.log_format_combo.addItem("JSONL (supports history loading)", "jsonl")
+        self.log_format_combo.addItem("Structured (needed for chat history)", "jsonl")
         self.log_format_combo.addItem("Plain text", "text")
         for i in range(self.log_format_combo.count()):
             if self.log_format_combo.itemData(i) == log_settings.log_format:
                 self.log_format_combo.setCurrentIndex(i)
                 break
         self.log_format_combo.currentIndexChanged.connect(self._on_chat_logging_changed)
+        self.log_format_combo.setToolTip(
+            "Structured writes JSONL files, which the app can read back as chat history.\n"
+            "Plain text is easier to read in a text editor but cannot be loaded back."
+        )
         log_layout.addRow("Format:", self.log_format_combo)
+
+        # Shown while the format is Plain text. History is not switched off
+        # by it: logs written earlier in the Structured format still load.
+        self.log_format_note = note_label(
+            "Chat history is read from Structured logs only. While the format is Plain "
+            "text, new messages are not added to the history."
+        )
+        log_layout.addRow(self.log_format_note)
 
         self.log_history_cb = QCheckBox("Load history on chat open")
         self.log_history_cb.setChecked(log_settings.load_history_on_open)
@@ -415,7 +452,7 @@ class ChatTab(QScrollArea):
         self.log_history_spin.setSuffix(" messages")
         self.log_history_spin.setValue(log_settings.history_lines)
         self.log_history_spin.valueChanged.connect(self._on_chat_logging_changed)
-        log_layout.addRow("History lines:", self.log_history_spin)
+        log_layout.addRow("Messages to load:", self.log_history_spin)
 
         # Current disk usage label
         self.log_disk_usage_label = QLabel()
@@ -442,6 +479,20 @@ class ChatTab(QScrollArea):
 
         layout.addStretch()
         self.setWidget(widget)
+        self._update_logging_dependents()
+
+    def _update_logging_dependents(self) -> None:
+        """Disable the logging settings that have nothing to act on."""
+        form = self._log_layout
+        logging_on = self.log_enabled_cb.isChecked()
+        set_row_enabled(form, self.log_disk_spin, logging_on)
+        set_row_enabled(form, self.log_format_combo, logging_on)
+        # History is only loaded while logging is on.
+        self.log_history_cb.setEnabled(logging_on)
+        set_row_enabled(form, self.log_history_spin, logging_on and self.log_history_cb.isChecked())
+        self.log_format_note.setVisible(
+            logging_on and self.log_format_combo.currentData() == "text"
+        )
 
     # --- Shared filter helpers ---
 
@@ -450,14 +501,17 @@ class ChatTab(QScrollArea):
         combo = QComboBox()
         combo.addItem("All", "all")
         for p in StreamPlatform:
-            combo.addItem(p.value.capitalize(), p.value)
+            combo.addItem(p.label, p.value)
         combo.setFixedWidth(100)
         return combo
 
     def _format_platform_label(self, user_key: str) -> str:
-        """Extract platform from user_key and return a capitalised label."""
+        """The platform a user_key belongs to, as its display name."""
         platform = user_key.split(":")[0] if ":" in user_key else "?"
-        return platform.capitalize()
+        try:
+            return StreamPlatform(platform).label
+        except ValueError:
+            return platform.capitalize()
 
     def _matches_platform_filter(self, user_key: str, platform_filter: str) -> bool:
         """Check if a user_key matches the selected platform filter."""
@@ -466,6 +520,17 @@ class ChatTab(QScrollArea):
         return user_key.startswith(platform_filter + ":")
 
     # --- Callbacks ---
+
+    def _update_new_window_state(self) -> None:
+        """A new window can only be asked of a browser that was named."""
+        named = self.browser_combo.currentData() != "default"
+        self.new_window_cb.setEnabled(named)
+        self.new_window_cb.setToolTip(
+            "Open chat in a browser window of its own instead of a tab"
+            if named
+            else "The system default browser opens chat wherever it chooses. "
+            "Pick a specific browser above to open chat in a window of its own."
+        )
 
     def _on_chat_client_changed(self, index: int) -> None:
         """Handle chat client type change."""
@@ -530,9 +595,12 @@ class ChatTab(QScrollArea):
             self.app._chat_window.update_banner_settings()
             self.app._chat_window.update_metrics_bar()
             self.app._chat_window.update_spellcheck()
+            # Font size, line spacing, timestamps and badges change row heights.
+            self.app._chat_window.relayout_all()
 
     def _on_chat_logging_changed(self) -> None:
         """Handle chat logging settings change."""
+        self._update_logging_dependents()
         log = self.app.settings.chat.logging
         log.enabled = self.log_enabled_cb.isChecked()
         log.max_disk_mb = self.log_disk_spin.value()
@@ -631,6 +699,24 @@ class ChatTab(QScrollArea):
             self.app.save_settings()
             self._refresh_blocked_list()
 
+    @staticmethod
+    def _require_fields(buttons: QDialogButtonBox, *edits: QLineEdit) -> None:
+        """Keep OK disabled until every field has something in it.
+
+        OK used to close the dialog and save nothing when a field was empty,
+        with no word about why.
+        """
+        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+
+        def update() -> None:
+            complete = all(edit.text().strip() for edit in edits)
+            ok_button.setEnabled(complete)
+            ok_button.setToolTip("" if complete else "Fill in both fields first")
+
+        for edit in edits:
+            edit.textChanged.connect(update)
+        update()
+
     # --- User Nicknames helpers ---
 
     def _refresh_nicknames_list(self) -> None:
@@ -659,7 +745,7 @@ class ChatTab(QScrollArea):
 
         platform_combo = QComboBox()
         for p in StreamPlatform:
-            platform_combo.addItem(p.value.capitalize(), p.value)
+            platform_combo.addItem(p.label, p.value)
         form.addRow("Platform:", platform_combo)
 
         username_edit = QLineEdit()
@@ -676,6 +762,7 @@ class ChatTab(QScrollArea):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
+        self._require_fields(buttons, username_edit, nickname_edit)
 
         if dialog.exec() == QDialog.DialogCode.Accepted:
             username = username_edit.text().strip()
@@ -746,7 +833,7 @@ class ChatTab(QScrollArea):
 
         platform_combo = QComboBox()
         for p in StreamPlatform:
-            platform_combo.addItem(p.value.capitalize(), p.value)
+            platform_combo.addItem(p.label, p.value)
         form.addRow("Platform:", platform_combo)
 
         username_edit = QLineEdit()
@@ -763,6 +850,7 @@ class ChatTab(QScrollArea):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
+        self._require_fields(buttons, username_edit, note_edit)
 
         if dialog.exec() == QDialog.DialogCode.Accepted:
             username = username_edit.text().strip()

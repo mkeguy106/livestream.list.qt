@@ -414,6 +414,9 @@ class NoOpPlacement:
     their actually-running copy and move that window instead.
     """
 
+    # MainWindow falls back to placing itself with Qt when this is False.
+    available = False
+
     def register_window(self, role, title, saved):
         pass
 
@@ -460,6 +463,16 @@ class MockApplication(QObject):
     def refresh(self, on_complete=None):
         if on_complete:
             on_complete()
+
+    def start_refresh_timer(self):
+        # MainWindow restarts the timer after a settings import. Nothing is
+        # refreshed on a timer here.
+        pass
+
+    def exit(self, code=0):
+        # MainWindow quits the application when it closes for good. The
+        # capture script decides for itself when to stop.
+        pass
 
 
 # ── Helpers ─────────────────────────────────────────────────────────
@@ -678,6 +691,7 @@ def capture_mpv_playback():
     """Capture a real live stream via streamlink+ffmpeg and create an mpv-style GIF."""
     import glob
     import json
+    import re
     import shutil
     import subprocess
     import tempfile
@@ -716,20 +730,56 @@ def capture_mpv_playback():
     except Exception as e:
         print(f"  Failed to find stream: {e}, skipping mpv capture")
         return
+    # A Twitch login is letters, digits and underscores. Anything else is not
+    # a channel, and is not handed to a program as an argument.
+    if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,25}", login):
+        print("  Unexpected channel name in the response, skipping mpv capture")
+        return
 
     print(f"  Capturing stream: {display} ({login})")
 
-    # Capture 2 seconds of video via streamlink + ffmpeg
+    # Capture 2 seconds of video via streamlink + ffmpeg: two processes joined
+    # by a pipe, each given its arguments as a list. The login comes out of a
+    # network response, so it never goes anywhere near a shell.
     tmp_dir = tempfile.mkdtemp(prefix="mpv-capture-")
     try:
-        subprocess.run(
-            f"streamlink twitch.tv/{login} best --stdout 2>/dev/null | "
-            f"ffmpeg -y -i pipe:0 -t 2 -vf 'fps=5,scale=640:360' "
-            f"{tmp_dir}/frame_%03d.png",
-            shell=True,
-            capture_output=True,
-            timeout=30,
-        )
+        try:
+            streamlink = subprocess.Popen(
+                ["streamlink", f"twitch.tv/{login}", "best", "--stdout"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as e:
+            print(f"  Could not run streamlink ({e}), skipping mpv capture")
+            return
+        try:
+            ffmpeg = subprocess.Popen(
+                [
+                    "ffmpeg", "-y", "-i", "pipe:0", "-t", "2",
+                    "-vf", "fps=5,scale=640:360",
+                    f"{tmp_dir}/frame_%03d.png",
+                ],
+                stdin=streamlink.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as e:
+            streamlink.kill()
+            streamlink.wait()
+            print(f"  Could not run ffmpeg ({e}), skipping mpv capture")
+            return
+        # ffmpeg holds the read end now. Closing ours lets streamlink notice
+        # when ffmpeg has had its two seconds and goes away.
+        if streamlink.stdout is not None:
+            streamlink.stdout.close()
+        try:
+            ffmpeg.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            ffmpeg.kill()
+            ffmpeg.wait()
+        finally:
+            streamlink.kill()
+            streamlink.wait()
         frame_files = sorted(glob.glob(f"{tmp_dir}/frame_*.png"))
         if not frame_files:
             print("  No frames captured, skipping mpv capture")

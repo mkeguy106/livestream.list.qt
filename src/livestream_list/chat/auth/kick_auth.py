@@ -42,6 +42,14 @@ class KickAuthFlow:
 
     def __init__(self, settings: KickSettings):
         self._settings = settings
+        # Why the last authenticate() returned False, so the caller can tell
+        # the user more than "not logged in": "timed_out" (nothing came back
+        # from the browser), "denied" (the user refused, or the callback was
+        # rejected) or "rejected" (Kick would not exchange the code). Empty
+        # after a success.
+        self.failure = ""
+        # What came back with a denial. From the callback request: untrusted.
+        self.failure_detail = ""
 
     @property
     def token(self) -> str:
@@ -69,6 +77,9 @@ class KickAuthFlow:
 
         Returns True if authentication was successful.
         """
+        self.failure = ""
+        self.failure_detail = ""
+
         # Start local OAuth server on port 65432 (must match registered redirect URI)
         server = OAuthServer(port=65432)
 
@@ -101,7 +112,15 @@ class KickAuthFlow:
             # Wait for authorization code
             code = await server.wait_for_code(timeout=timeout)
             if not code:
-                logger.error("Kick OAuth: no authorization code received")
+                # The server ends the wait early when the browser reports an
+                # error; otherwise the wait ran out.
+                if server.error:
+                    self.failure = "denied"
+                    self.failure_detail = server.error
+                    logger.error("Kick OAuth: authorization failed: %.200s", server.error)
+                else:
+                    self.failure = "timed_out"
+                    logger.error("Kick OAuth: no authorization code received")
                 return False
 
             # Exchange code for tokens
@@ -109,6 +128,8 @@ class KickAuthFlow:
             if success:
                 await self._fetch_login_name()
                 logger.info("Kick OAuth login successful")
+            else:
+                self.failure = "rejected"
             return success
 
         finally:

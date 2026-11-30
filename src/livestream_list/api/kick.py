@@ -9,7 +9,7 @@ import aiohttp
 
 from ..core.models import Channel, Livestream, StreamPlatform
 from ..core.settings import KickSettings
-from .base import BaseApiClient, safe_json
+from .base import BaseApiClient, describe_error, safe_json
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +114,9 @@ class KickApiClient(BaseApiClient):
                     except ValueError:
                         pass
 
-        except aiohttp.ClientError:
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            # Only the "last seen" date is lost. Letting a timeout escape would
+            # fail, and retry, the whole status lookup that asked for it.
             pass
 
         return None
@@ -203,7 +205,7 @@ class KickApiClient(BaseApiClient):
             return Livestream(
                 channel=channel,
                 live=False,
-                error_message=str(e),
+                error_message=describe_error(e),
             )
 
     async def get_livestreams(self, channels: list[Channel]) -> list[Livestream]:
@@ -230,7 +232,7 @@ class KickApiClient(BaseApiClient):
                     Livestream(
                         channel=channels[i],
                         live=False,
-                        error_message=str(result),
+                        error_message=describe_error(result),
                     )
                 )
             else:

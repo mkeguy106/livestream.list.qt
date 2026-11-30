@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import html
 import logging
+import math
 import re
 import time
 import unicodedata
-import webbrowser
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 
+import shiboken6
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
@@ -34,8 +36,10 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListView,
+    QMenu,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QStyle,
     QStyleOptionFrame,
     QStyleOptionViewItem,
@@ -46,6 +50,7 @@ from PySide6.QtWidgets import (
 
 from ...chat.emotes.cache import EmoteCache
 from ...chat.models import (
+    ChatBadge,
     ChatEmote,
     ChatMessage,
     ChatRoomState,
@@ -54,13 +59,15 @@ from ...chat.models import (
     ModerationEvent,
 )
 from ...chat.spellcheck.checker import caret_inside
-from ...chat.workers import AsyncTaskWorker
 from ...core.models import Livestream, StreamPlatform
 from ...core.settings import BuiltinChatSettings
+from ...core.text_offsets import from_utf16_offset, to_utf16_offset, utf16_len
+from ...core.urls import is_web_url, open_url
+from ..safe_text import escape, plain_tooltip, safe_link, set_plain_text
 from ..theme import contrasting_text_color, get_theme
 from .emote_completer import EmoteCompleter
 from .emote_picker import EmotePickerWidget
-from .link_preview import LinkPreviewCache
+from .link_preview import BackgroundCalls, LinkPreviewCache
 from .mention_completer import MentionCompleter
 from .message_delegate import ChatMessageDelegate
 from .message_model import ChatMessageModel, MessageRole
@@ -74,11 +81,106 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# A link with no attributes but its address, as safe_link() writes them. The
+# address is escaped by the caller, so it cannot contain a quote.
+_UNSTYLED_LINK_RE = re.compile(r'<a href="([^"]*)">')
+
+# href of the "Log in..." link in the not-logged-in banner. It is not a web
+# address: clicking it asks the chat window to open Preferences > Accounts.
+LOGIN_LINK = "app:log-in"
+
+# How long a confirmation line ("Blocked ...") stays up.
+NOTICE_DURATION_MS = 10_000
+
+# How long an error stays in the banner above the input. Longer than a
+# notice: it has to be noticed and read, and may say what to do next.
+ERROR_BANNER_DURATION_MS = 20_000
+
+# A wait shorter than this is over before anyone could click "Reconnect now".
+MIN_DELAY_FOR_RECONNECT_BUTTON = 3
+
 # Regex to find !command patterns in stream titles
 COMMAND_PATTERN = re.compile(r"(!\w+)")
 
 # Number of rows above/below viewport to pre-fetch animation frames for
 ANIMATION_BUFFER_ROWS = 50
+
+# Everything str.splitlines() treats as a line boundary. QLineEdit keeps these
+# when text is pasted, and a chat protocol that is line-based (Twitch IRC)
+# would read whatever follows one as a second command.
+_LINE_BREAKS_RE = re.compile(
+    "[\n\r\x0b\x0c\x1c\x1d\x1e\x85\N{LINE SEPARATOR}\N{PARAGRAPH SEPARATOR}]+"
+)
+
+# Twitch badges whose holders slow mode does not apply to.
+_SLOW_MODE_EXEMPT_BADGES = frozenset(
+    {"broadcaster", "moderator", "lead_moderator", "vip", "staff", "admin", "global_mod"}
+)
+
+# How long after a send a "this room is in slow mode" report is still taken to
+# be the answer to that send (YouTube only reveals the interval that way).
+_SLOW_MODE_SEND_WINDOW = 10.0
+
+_PROVIDER_LABELS = {
+    "twitch": "Twitch",
+    "kick": "Kick",
+    "7tv": "7TV",
+    "bttv": "BTTV",
+    "ffz": "FFZ",
+}
+
+
+def sanitize_outgoing(text: str) -> str:
+    """Return ``text`` as one line, ready to hand to a chat connection.
+
+    Runs of line breaks become a single space and NUL is dropped. A chat
+    message is one line; sent verbatim, a pasted "hello\\nPRIVMSG #other :spam"
+    would put a second command on the wire under the user's own login.
+    """
+    return _LINE_BREAKS_RE.sub(" ", text.replace("\x00", "")).strip()
+
+
+# Tooltip text for things chatters control. Qt renders a tooltip that looks
+# like HTML as HTML, so each of these goes through plain_tooltip().
+
+
+def emote_tooltip(emote: ChatEmote) -> str:
+    provider = _PROVIDER_LABELS.get(emote.provider, emote.provider)
+    return plain_tooltip(f"{emote.name}\n({provider})")
+
+
+def badge_tooltip(badge: ChatBadge) -> str:
+    return plain_tooltip(badge.title or badge.name)
+
+
+def link_tooltip(domain: str, title: str | None) -> str:
+    """Tooltip for a link in chat. ``title`` is None while it is being fetched."""
+    if title is None:
+        return plain_tooltip(f"{domain}\nLoading...")
+    if title:
+        return plain_tooltip(f"{title}\n{domain}")
+    return plain_tooltip(domain)
+
+
+def _url_domain(url: str) -> str:
+    try:
+        return urlsplit(url).netloc
+    except ValueError:
+        return ""
+
+
+def _clickable_url(
+    delegate: ChatMessageDelegate, pos: QPoint, option: QStyleOptionViewItem, message: ChatMessage
+) -> str | None:
+    """The URL under ``pos``, unless the message was removed by a moderator.
+
+    A deleted message is drawn struck through or replaced by a placeholder,
+    but its text is still there to hit-test. The link someone was just
+    moderated for posting must not stay one click away.
+    """
+    if message.is_moderated:
+        return None
+    return delegate._get_url_at_position(pos, option, message)
 
 
 class ClickableTitleLabel(QLabel):
@@ -100,9 +202,7 @@ class ClickableTitleLabel(QLabel):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Detect link clicks using QTextDocument hit-testing."""
         if event.button() == Qt.MouseButton.LeftButton:
-            doc = QTextDocument()
-            doc.setHtml(self.text())
-            doc.setTextWidth(self.contentsRect().width())
+            doc = self._hit_test_document()
             # Adjust click position relative to content area
             pos = event.position().toPoint() - self.contentsRect().topLeft()
             anchor = doc.documentLayout().anchorAt(pos)
@@ -110,6 +210,16 @@ class ClickableTitleLabel(QLabel):
                 self.linkActivated.emit(anchor)
                 return
         super().mouseReleaseEvent(event)
+
+    def _hit_test_document(self) -> QTextDocument:
+        """Lay the label's text out the way the label itself draws it."""
+        doc = QTextDocument()
+        # Without this the document uses the application font, not the
+        # stylesheet's, and its links sit somewhere else than the painted ones.
+        doc.setDefaultFont(self.font())
+        doc.setHtml(self.text())
+        doc.setTextWidth(self.contentsRect().width())
+        return doc
 
 
 class DismissibleBanner(QWidget):
@@ -125,6 +235,8 @@ class DismissibleBanner(QWidget):
     def __init__(self, parent: QWidget | None = None, clickable_links: bool = True):
         super().__init__(parent)
         self._clickable_external = clickable_links
+        self._markup = ""  # the text as the caller set it
+        self._link_color = ""  # set with the banner colors
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -133,7 +245,11 @@ class DismissibleBanner(QWidget):
         # Content label - no max height, allows natural word wrap sizing
         if clickable_links:
             self._label = QLabel()
-            self._label.setOpenExternalLinks(True)
+            # The banner text is markup built by the caller, who escapes it.
+            self._label.setTextFormat(Qt.TextFormat.RichText)
+            # Not setOpenExternalLinks(True): that hands any href, whatever
+            # its scheme, to the desktop. open_url() only opens http(s).
+            self._label.linkActivated.connect(self._open_link)
         else:
             self._label = ClickableTitleLabel()
             self._label.linkActivated.connect(self.link_activated.emit)
@@ -164,9 +280,27 @@ class DismissibleBanner(QWidget):
         self.hide()
         self.dismissed.emit()
 
+    def _open_link(self, url: str) -> None:
+        """Open a clicked link in the browser."""
+        open_url(url)
+
     def setText(self, text: str) -> None:  # noqa: N802
         """Set the banner text."""
-        self._label.setText(text)
+        self._markup = text
+        self._label.setText(self._with_link_color(text))
+
+    def _with_link_color(self, markup: str) -> str:
+        """Give links that carry no style of their own the banner's text color.
+
+        Qt draws an unstyled link in the application palette's link color,
+        the desktop's blue, which is unreadable on a dark banner. Neither a
+        stylesheet (there is no "QLabel a" selector) nor the label's palette
+        changes that; only a style on the link does. Links keep their
+        underline, which is what tells them from the text around them.
+        """
+        if not self._link_color:
+            return markup
+        return _UNSTYLED_LINK_RE.sub(rf'<a href="\1" style="color: {self._link_color};">', markup)
 
     def setToolTip(self, text: str) -> None:  # noqa: N802
         """Set tooltip on the label."""
@@ -190,11 +324,10 @@ class DismissibleBanner(QWidget):
                 border: none;
                 border-bottom: 1px solid #333;
             }}
-            QLabel a {{
-                color: #6db3f2;
-                text-decoration: none;
-            }}
         """)
+        self._link_color = text_color
+        if self._markup:
+            self._label.setText(self._with_link_color(self._markup))
         # Style the overlay close button - semi-transparent, rounds nicely
         self._close_btn.setStyleSheet(f"""
             QPushButton {{
@@ -310,6 +443,10 @@ class ChatInput(QLineEdit):
         if not self._spell_checker:
             return
         text = self.text()
+        # Offsets from the checker, and every range kept on this widget, are
+        # Python (code point) indices into the text. Qt's cursor and selection
+        # use UTF-16 offsets, which differ once the text contains an emoji, so
+        # values are converted wherever they cross into or out of QLineEdit.
         results = self._spell_checker.check_text(text)
 
         if not self._autocorrect_enabled:
@@ -321,7 +458,7 @@ class ChatInput(QLineEdit):
         corrections: list[tuple[int, int, str, str]] = []  # (start, end, original, replacement)
         keep_red: list[tuple[int, int]] = []
 
-        caret = self.cursorPosition()
+        caret = from_utf16_offset(text, self.cursorPosition())
 
         for start, end, word in results:
             # Only autocorrect each word once per message — if the user changes it
@@ -359,25 +496,32 @@ class ChatInput(QLineEdit):
         corrections.sort(key=lambda c: c[0], reverse=True)
         cursor_pos = caret
 
+        # Signals stay blocked while the text is in an intermediate state (the
+        # caret is parked after each replacement in turn), so listeners never
+        # see a half-corrected text.
         self.blockSignals(True)
         new_greens: list[tuple[int, int, str]] = []
         for start, end, original, replacement in corrections:
             # setSelection + insert goes through QLineEdit's undo stack, so an
             # unwanted correction can be taken back with Ctrl+Z. setText()
             # clears that stack, which left the user no way to undo.
-            self.setSelection(start, end - start)
+            # Corrections run back to front, so the text before `start` is
+            # still as the checker saw it.
+            self.setSelection(to_utf16_offset(text, start), utf16_len(text[start:end]))
             self.insert(replacement)
             diff = len(replacement) - len(original)
             if cursor_pos > end:
                 cursor_pos += diff
             elif cursor_pos > start:
                 cursor_pos = start + len(replacement)
+            # An earlier (later in the text) highlight moves with this edit
+            new_greens = [(s + diff, e + diff, w) for s, e, w in new_greens]
             new_greens.append((start, start + len(replacement), replacement))
             self._corrected_words.add(original.lower())
 
-        self.setCursorPosition(cursor_pos)
-        self.blockSignals(False)
         new_text = self.text()
+        self.setCursorPosition(to_utf16_offset(new_text, cursor_pos))
+        self.blockSignals(False)
 
         # Re-run spellcheck on corrected text (without autocorrect to avoid recursion)
         new_results = self._spell_checker.check_text(new_text)
@@ -387,6 +531,13 @@ class ChatInput(QLineEdit):
         self._green_highlights = new_greens
         self._green_timer.start()
         self.update()
+
+        # Now that the text and caret are final, say so once. The completers
+        # and the character counter work from textChanged; without it they
+        # went on describing the text as it was before the correction.
+        self.textChanged.emit(new_text)
+        # ...which also schedules a recheck of the text just checked.
+        self._check_timer.stop()
 
     def event(self, event: QEvent) -> bool:  # noqa: N802
         """Intercept Tab key before Qt's focus navigation handles it."""
@@ -400,6 +551,14 @@ class ChatInput(QLineEdit):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         """Route navigation keys to completers first."""
+        # An open completer popup gets the first say. Reply-cancel and message
+        # history used to run before it, so Up/Down recalled an old message
+        # instead of moving the selection, and Escape cancelled the reply
+        # while leaving the popup open. The keypad's Enter counts as Return.
+        key = Qt.Key.Key_Return if event.key() == Qt.Key.Key_Enter else event.key()
+        for completer in self._completers:
+            if completer.handle_key_press(key):
+                return
         # Escape cancels reply mode on the parent ChatWidget
         if event.key() == Qt.Key.Key_Escape:
             parent: QObject | None = self.parent()
@@ -414,24 +573,41 @@ class ChatInput(QLineEdit):
                 self._draft = self.text()
             if self._history_index < len(self._message_history) - 1:
                 self._history_index += 1
-                self.setText(self._message_history[self._history_index])
+                self._recall(self._message_history[self._history_index])
             return
         if event.key() == Qt.Key.Key_Down:
             if self._history_index > 0:
                 self._history_index -= 1
-                self.setText(self._message_history[self._history_index])
+                self._recall(self._message_history[self._history_index])
                 return
             if self._history_index == 0:
                 self._history_index = -1
-                self.setText(self._draft)
+                self._recall(self._draft)
                 return
         # Dismiss spell popup on Space (user moved on to next word)
         if event.key() == Qt.Key.Key_Space and self._spell_completer:
             self._spell_completer._dismiss()
-        for completer in self._completers:
-            if completer.handle_key_press(event.key()):
-                return
         super().keyPressEvent(event)
+
+    def _recall(self, text: str) -> None:
+        """Put a line from the message history (or the draft) into the box.
+
+        Nobody is typing it, so no completer may open for it. A recalled line
+        ending in "@name" or ":emo" opened its popup, which then took the
+        next Up and Down: the history could not be moved past that line.
+        """
+        self.replace_text(text)
+        for completer in self._completers:
+            completer._dismiss()
+
+    def replace_text(self, text: str) -> None:
+        """Replace the whole text as an edit the user can undo.
+
+        ``setText()`` clears QLineEdit's undo stack, so whatever the user had
+        typed would be gone for good.
+        """
+        self.selectAll()
+        self.insert(text)
 
     def _text_content_rect(self) -> QRect:
         """Return the rect where text is actually rendered inside the QLineEdit."""
@@ -458,7 +634,7 @@ class ChatInput(QLineEdit):
         # Compute where position 0 of text renders, accounting for scroll.
         # Use cursorRect center (not left edge) since the caret aligns with
         # the center of the cursor bounding rect, not its left edge.
-        cur_pos = self.cursorPosition()
+        cur_pos = from_utf16_offset(text, self.cursorPosition())
         cur_visible_x = self.cursorRect().center().x()
         cur_text_x = fm.horizontalAdvance(text[:cur_pos])
         text_origin_x = cur_visible_x - cur_text_x
@@ -520,8 +696,8 @@ class ChatInput(QLineEdit):
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """On left-click, show spell suggestions or dismiss popup."""
         if event.button() == Qt.MouseButton.LeftButton and self._spell_completer:
-            click_pos = self.cursorPositionAt(event.pos())
             text = self.text()
+            click_pos = from_utf16_offset(text, self.cursorPositionAt(event.pos()))
 
             # Check if click is on a misspelled word
             for start, end in self._misspelled_ranges:
@@ -551,6 +727,8 @@ class ChatWidget(QWidget, ChatSearchMixin):
     settings_changed = Signal()  # any chat setting toggled
     whisper_requested = Signal(str, str)  # partner_display_name, partner_user_id
     always_on_top_changed = Signal(bool)
+    login_requested = Signal()  # the "Log in..." link: open Preferences > Accounts
+    reconnect_requested = Signal(str)  # channel_key: reconnect this chat now
 
     def __init__(
         self,
@@ -603,7 +781,29 @@ class ChatWidget(QWidget, ChatSearchMixin):
         self._emotes_by_provider: dict[str, list[ChatEmote]] = {}
         self._channel_emote_names: set[str] = set()
         self._locked_emote_names: set[str] = set()
-        self._link_preview_cache = LinkPreviewCache()
+        # Network fetches (link previews, user cards) run through these. Both
+        # are children of this widget, and neither owns a thread, so closing
+        # the tab mid-fetch destroys nothing that is still running.
+        self._background = BackgroundCalls(self)
+        self._link_preview_cache = LinkPreviewCache(self)
+        self._link_preview_cache.preview_ready.connect(self._on_link_preview_ready)
+        self._link_tooltip: tuple[str, QPoint] | None = None  # link tooltip on screen
+        # True between an explicit "disconnected" and the next "connected".
+        # Not the same as "never connected": a widget built for a channel
+        # that is already connected is not told so.
+        self._disconnected = False
+        self._reconnect_remaining = 0
+        self._reconnect_skippable = False  # the wait is long enough to offer skipping
+        self._reconnect_gave_up = False  # the worker has stopped retrying
+        self._login_banner_message = ""  # the not-logged-in line while it applies
+        self._last_send_at: float | None = None  # time.monotonic() of the last send
+        self._slow_mode_exempt = False  # our own badges exempt us (mod, VIP, ...)
+        self._slow_mode_had_focus = False
+        # The banner settings as this widget last saw them, to tell "turned
+        # back on" apart from "some other setting changed".
+        self._seen_show_title = settings.show_stream_title
+        self._seen_show_socials = settings.show_socials_banner
+        self._cleaned_up = False
         # User card hover state
         self._card_hover_timer = QTimer(self)
         self._card_hover_timer.setSingleShot(True)
@@ -709,22 +909,36 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
         layout.addWidget(self._list_view)
 
-        # Connecting indicator (shown until connection is established)
+        # Connection status: "Connecting...", the reconnect countdown, or the
+        # give-up message, with a button where there is something to do about
+        # it. It fills the tab until there are messages to show; after that
+        # it is a strip under them (see _show_connection_status).
+        self._connection_status = QWidget()
+        self._connection_status.setObjectName("chat_connection_status")
+        status_layout = QVBoxLayout(self._connection_status)
+        status_layout.setContentsMargins(12, 8, 12, 8)
+        status_layout.setSpacing(6)
+        status_layout.addStretch(1)
         self._connecting_label = QLabel("Connecting to chat...")
         self._connecting_label.setObjectName("chat_connecting")
-        self._connecting_label.setAlignment(
-            Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
-        )
-        self._connecting_label.setSizePolicy(
-            self._connecting_label.sizePolicy().horizontalPolicy(),
-            self._list_view.sizePolicy().verticalPolicy(),
-        )
-        layout.addWidget(self._connecting_label)
+        self._connecting_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._connecting_label.setWordWrap(True)
+        self._connecting_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_layout.addWidget(self._connecting_label)
+        self._reconnect_button = QPushButton("Reconnect now")
+        self._reconnect_button.setObjectName("chat_reconnect_btn")
+        self._reconnect_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reconnect_button.clicked.connect(self._on_reconnect_clicked)
+        self._reconnect_button.hide()
+        status_layout.addWidget(self._reconnect_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        status_layout.addStretch(1)
+        layout.addWidget(self._connection_status)
         if self._is_dm:
             # DM tabs don't connect — show list immediately
-            self._connecting_label.hide()
+            self._connection_status.hide()
         else:
             self._list_view.hide()
+            self._show_connection_status("Connecting to chat...")
 
         # Hype chat pinned banner (hidden by default)
         self._hype_banner = QWidget()
@@ -739,6 +953,8 @@ class ChatWidget(QWidget, ChatSearchMixin):
         hype_layout.setContentsMargins(8, 4, 4, 4)
         hype_layout.setSpacing(6)
         self._hype_label = QLabel()
+        # Markup on purpose (bold name); add_messages() escapes what goes in.
+        self._hype_label.setTextFormat(Qt.TextFormat.RichText)
         self._hype_label.setStyleSheet("color: #ffd700; font-size: 11px; border: none;")
         self._hype_label.setWordWrap(True)
         hype_layout.addWidget(self._hype_label, 1)
@@ -902,7 +1118,10 @@ class ChatWidget(QWidget, ChatSearchMixin):
             "color: #bf94ff; font-size: 11px; font-weight: bold; border: none;"
         )
         self._sub_anniversary_label.setWordWrap(True)
-        self._sub_anniversary_label.setOpenExternalLinks(True)
+        self._sub_anniversary_label.setTextFormat(Qt.TextFormat.RichText)
+        # Links go through open_url() (http(s) only, off the GUI thread)
+        # rather than Qt's own setOpenExternalLinks().
+        self._sub_anniversary_label.linkActivated.connect(self._open_link)
         sa_layout.addWidget(self._sub_anniversary_label, 1)
         sa_dismiss = QPushButton("\u2715")
         sa_dismiss.setFixedSize(20, 20)
@@ -936,6 +1155,21 @@ class ChatWidget(QWidget, ChatSearchMixin):
         reply_layout.addWidget(reply_close)
         self._reply_widget.hide()
         layout.addWidget(self._reply_widget)
+
+        # Confirmation line for an action that otherwise shows nothing
+        # ("Blocked ..."). Goes away by itself. The text can carry a display
+        # name chosen by a stranger, so it is never markup.
+        self._notice_label = QLabel()
+        self._notice_label.setObjectName("chat_notice")
+        self._notice_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._notice_label.setWordWrap(True)
+        self._notice_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._notice_label.hide()
+        layout.addWidget(self._notice_label)
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.setInterval(NOTICE_DURATION_MS)
+        self._notice_timer.timeout.connect(self._notice_label.hide)
 
         # Input area
         input_layout = QHBoxLayout()
@@ -971,7 +1205,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
         self._settings_button = QPushButton("\u2699")
         self._settings_button.setObjectName("chat_settings_btn")
         self._settings_button.setFixedSize(28, 28)
-        self._settings_button.setToolTip("Chat settings")
+        self._settings_button.setToolTip("Chat options")
         self._settings_button.clicked.connect(self._show_settings_menu)
         input_layout.addWidget(self._settings_button)
 
@@ -981,38 +1215,30 @@ class ChatWidget(QWidget, ChatSearchMixin):
         self._emote_picker = EmotePickerWidget(self)
         self._emote_picker.emote_selected.connect(self._insert_emote)
 
-        # Auth feedback banner (shown when not authenticated)
+        # Banner under the input. Says "not logged in" with a link to log in,
+        # or shows an error (a refused send, a failed lookup).
         theme = get_theme()
         banner_bg = theme.chat_banner_bg
         banner_text = theme.chat_banner_text
         banner_border = theme.border
 
-        self._auth_banner = QLabel("Not logged in \u2014 chat is read-only")
+        self._auth_banner = QLabel()
+        # Error strings can quote the server: those are set as plain text
+        # (set_plain_text). Only the not-logged-in line, built here, is markup.
+        self._auth_banner.setTextFormat(Qt.TextFormat.PlainText)
+        self._auth_banner.setWordWrap(True)
         self._auth_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._auth_banner_style = f"""
-            QLabel {{
-                background-color: {banner_bg};
-                color: {banner_text};
-                border: 1px solid {banner_border};
-                border-radius: 3px;
-                padding: 4px 8px;
-                font-size: 11px;
-            }}
-        """
-        sc = QColor(theme.chat_system_message)
-        sc.setAlpha(50)
-        rgba = f"rgba({sc.red()}, {sc.green()}, {sc.blue()}, {sc.alpha()})"
-        self._auth_banner_error_style = f"""
-            QLabel {{
-                background-color: {rgba};
-                color: {theme.chat_system_message};
-                border: 1px solid {theme.chat_system_message};
-                border-radius: 3px;
-                padding: 4px 8px;
-                font-size: 11px;
-            }}
-        """
-        self._auth_banner.setStyleSheet(self._auth_banner_style)
+        self._auth_banner.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse
+            | Qt.TextInteractionFlag.LinksAccessibleByKeyboard
+        )
+        self._auth_banner.linkActivated.connect(self._on_auth_banner_link)
+        self._auth_banner_shows_error = False
+        self._banner_error_timer = QTimer(self)
+        self._banner_error_timer.setSingleShot(True)
+        self._banner_error_timer.setInterval(ERROR_BANNER_DURATION_MS)
+        self._banner_error_timer.timeout.connect(self._clear_banner_error)
+        self._update_auth_banner_styles()
         self._auth_banner.hide()
         layout.addWidget(self._auth_banner)
 
@@ -1137,29 +1363,44 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
         Filters blocked users and handles auto-scrolling.
         """
-        # Filter blocked users
-        blocked = set(self.settings.blocked_users)
-        filtered = [msg for msg in messages if f"{msg.platform.value}:{msg.user.id}" not in blocked]
+        filtered = self._without_blocked(messages)
 
         if not filtered:
             return
 
-        # Track usernames for @mention autocomplete and spellcheck dictionary
-        for msg in filtered:
-            self._mention_completer.add_username(msg.user.display_name)
-            if self._spell_checker:
-                self._spell_checker.dictionary.add_username(msg.user.display_name)
+        self._learn_usernames(filtered)
 
-        # Hide the "Waiting for messages" indicator on first message
-        if self._connecting_label.isVisible():
-            self._connecting_label.hide()
+        # Our own messages (the local echo) carry our badges for this channel,
+        # which is how we know whether slow mode applies to us.
+        for msg in filtered:
+            if msg.user.id == "self":
+                self._slow_mode_exempt = any(
+                    badge.name in _SLOW_MODE_EXEMPT_BADGES for badge in msg.user.badges
+                )
+                # A message of ours went out: whatever an earlier error said
+                # about sending no longer describes the chat.
+                self._clear_banner_error()
+        # The echo is shown once the connection confirms the send, so it can
+        # arrive after the countdown for that send has started. Finding out
+        # only now that slow mode does not apply to us, lift the lock.
+        if self._slow_mode_exempt and self._slow_mode_timer.isActive():
+            self._restore_input_after_slow_mode()
+
+        # A message arriving while we are connecting means the chat is up.
+        # After a drop it does not: the last batch before the drop is
+        # delivered a moment after the "disconnected" that follows it, and
+        # hiding the status then left a dead chat with nothing saying so.
+        if not self._disconnected and not self._connection_status.isHidden():
+            self._hide_connection_status()
 
         # Show hype chat banner for paid pinned messages
         for msg in filtered:
             if msg.is_hype_chat:
                 amount_str = f"{msg.hype_chat_currency} {msg.hype_chat_amount}"
+                # Every part comes from the network and the label is rich text
                 self._hype_label.setText(
-                    f"<b>{msg.user.display_name}</b> \u2014 {amount_str}: {msg.text}"
+                    f"<b>{escape(msg.user.display_name)}</b> \u2014 "
+                    f"{escape(amount_str)}: {escape(msg.text)}"
                 )
                 self._hype_banner.show()
 
@@ -1195,28 +1436,83 @@ class ChatWidget(QWidget, ChatSearchMixin):
         if not settings.enabled or not settings.load_history_on_open:
             return
         messages = chat_log_writer.load_recent_history(self.channel_key, settings.history_lines)
+        # The log keeps everything; blocking someone has to hide what they
+        # already said as well, or reopening the channel brings them back.
+        messages = self._without_blocked(messages or [])
         if messages:
+            self._learn_usernames(messages)
             self._model.add_messages(messages)
+
+    def _without_blocked(self, messages: list[ChatMessage]) -> list[ChatMessage]:
+        """Drop messages from users the user has blocked."""
+        blocked = set(self.settings.blocked_users)
+        return [msg for msg in messages if f"{msg.platform.value}:{msg.user.id}" not in blocked]
+
+    def _learn_usernames(self, messages: list[ChatMessage]) -> None:
+        """Track usernames for @mention autocomplete and the spellcheck dictionary."""
+        for msg in messages:
+            self._mention_completer.add_username(msg.user.display_name)
+            if self._spell_checker:
+                self._spell_checker.dictionary.add_username(msg.user.display_name)
 
     def set_connected(self) -> None:
         """Hide the connecting indicator and show the message list."""
-        self._connecting_label.hide()
+        self._disconnected = False
+        # "Not connected", "Connection failed: ..." and the like are over
+        self._clear_banner_error()
+        self._hide_connection_status()
         self._list_view.show()
-        # Stop any active reconnect countdown
-        if hasattr(self, "_reconnect_timer") and self._reconnect_timer.isActive():
-            self._reconnect_timer.stop()
 
     def set_disconnected(self) -> None:
         """Show a disconnected message alongside the message list."""
-        self._connecting_label.setText("Disconnected. Reconnecting\u2026")
-        self._connecting_label.show()
+        self._disconnected = True
+        # The worker announces how long it will wait a moment later
+        # (set_reconnecting), or that it will not retry (set_reconnect_failed).
+        self._show_connection_status("Chat disconnected. Reconnecting\u2026")
         # Keep _list_view visible so user can still see past messages
+
+    def _show_connection_status(self, text: str, action: str = "") -> None:
+        """Show the connection status line, with a button named ``action`` if given.
+
+        With no messages on screen it fills the tab. Once there are messages
+        it is a strip under them: sharing the space evenly, as it once did,
+        cut the message list in half on every dropped connection.
+        """
+        self._connecting_label.setText(text)
+        self._reconnect_button.setText(action)
+        self._reconnect_button.setVisible(bool(action))
+        fill = self._list_view.isHidden()
+        policy = self._connection_status.sizePolicy()
+        policy.setVerticalPolicy(
+            QSizePolicy.Policy.Expanding if fill else QSizePolicy.Policy.Maximum
+        )
+        self._connection_status.setSizePolicy(policy)
+        self._connection_status.show()
+
+    def _hide_connection_status(self) -> None:
+        self._connection_status.hide()
+        self._reconnect_button.hide()
+        self._reconnect_gave_up = False
+        # Stop any active reconnect countdown
+        if hasattr(self, "_reconnect_timer"):
+            self._reconnect_timer.stop()
+
+    def _show_offline_notice(self) -> None:
+        """Tell the user their message was held back because chat is offline."""
+        self._show_banner_error(
+            "Not connected \u2014 your message was not sent. "
+            "It is still in the box; send it again once chat reconnects.",
+            timed=False,  # true until the chat reconnects, which takes it down
+        )
+        self._restriction_banner.hide()
 
     def set_reconnecting(self, delay: float) -> None:
         """Show a reconnecting countdown alongside the message list."""
-        self._reconnect_remaining = int(delay)
+        self._disconnected = True
+        # Rounded up: the first wait is about a second, and "in 0s" is wrong
+        self._reconnect_remaining = max(1, math.ceil(delay))
+        self._reconnect_skippable = self._reconnect_remaining >= MIN_DELAY_FOR_RECONNECT_BUTTON
         self._update_reconnect_label()
-        self._connecting_label.show()
         if not hasattr(self, "_reconnect_timer"):
             self._reconnect_timer = QTimer(self)
             self._reconnect_timer.setInterval(1000)
@@ -1224,24 +1520,47 @@ class ChatWidget(QWidget, ChatSearchMixin):
         self._reconnect_timer.start()
 
     def set_reconnect_failed(self) -> None:
-        """Show a permanent connection lost message."""
+        """Say that reconnecting has stopped, and what the user can do."""
+        self._disconnected = True
         if hasattr(self, "_reconnect_timer"):
             self._reconnect_timer.stop()
-        self._connecting_label.setText("Connection lost. Could not reconnect.")
-        self._connecting_label.show()
+        # The worker has exited: nothing more happens unless the user acts.
+        # "Reconnect" starts a fresh connection. A login the platform no
+        # longer accepts needs replacing first.
+        self._reconnect_gave_up = True
+        self._show_connection_status(
+            "Chat disconnected and will not reconnect on its own. "
+            "Reconnect to try again. If that keeps failing, log in again in "
+            "Preferences > Accounts.",
+            action="Reconnect",
+        )
+
+    def _on_reconnect_clicked(self) -> None:
+        """Reconnect now: skip the countdown, or start again after giving up."""
+        if hasattr(self, "_reconnect_timer"):
+            self._reconnect_timer.stop()
+        gave_up = self._reconnect_gave_up
+        self._reconnect_gave_up = False
+        self._show_connection_status("Connecting to chat..." if gave_up else "Reconnecting\u2026")
+        self.reconnect_requested.emit(self.channel_key)
 
     def _reconnect_countdown_tick(self) -> None:
         """Decrement the reconnect countdown label each second."""
         self._reconnect_remaining -= 1
         if self._reconnect_remaining <= 0:
             self._reconnect_timer.stop()
-            self._connecting_label.setText("Reconnecting\u2026")
+            # The attempt is under way: there is no wait left to skip
+            self._show_connection_status("Reconnecting\u2026")
         else:
             self._update_reconnect_label()
 
     def _update_reconnect_label(self) -> None:
         """Update the reconnect label with the current countdown."""
-        self._connecting_label.setText(f"Reconnecting in {self._reconnect_remaining}s\u2026")
+        self._reconnect_gave_up = False
+        self._show_connection_status(
+            f"Chat disconnected. Reconnecting in {self._reconnect_remaining}s\u2026",
+            action="Reconnect now" if self._reconnect_skippable else "",
+        )
 
     def set_authenticated(self, state: bool) -> None:
         """Enable or disable the input based on authentication state."""
@@ -1253,25 +1572,123 @@ class ChatWidget(QWidget, ChatSearchMixin):
                 self._input.setPlaceholderText(f"Whisper to {self._dm_partner_name}...")
             else:
                 self._input.setPlaceholderText("Send a message...")
+            self._login_banner_message = ""
+            self._clear_banner_error()
             self._auth_banner.hide()
         else:
             if self._is_dm:
-                platform_name = "Twitch"
+                self._input.setPlaceholderText("Log in to Twitch to whisper")
+                message = "Not logged in to Twitch \u2014 whispers cannot be sent or received."
             elif self.livestream:
-                platform_name = self.livestream.channel.platform.value.title()
+                platform_name = self.livestream.channel.platform.label
+                self._input.setPlaceholderText(f"Log in to {platform_name} to chat")
+                message = f"Not logged in \u2014 {platform_name} chat is read-only."
             else:
-                platform_name = "chat"
-            self._input.setPlaceholderText(f"Log in to {platform_name} to chat")
-            self._auth_banner.setText(f"Not logged in \u2014 {platform_name} chat is read-only")
+                self._input.setPlaceholderText("Log in to chat")
+                message = "Not logged in \u2014 chat is read-only."
+            self._show_login_banner(message)
+
+    def _show_login_banner(self, message: str) -> None:
+        """Show ``message`` in the banner, followed by a "Log in..." link."""
+        self._login_banner_message = message
+        self._auth_banner_shows_error = False
+        self._banner_error_timer.stop()
+        self._auth_banner.setStyleSheet(self._auth_banner_style)
+        # The link takes the banner's own text color. Left to the palette it
+        # is the desktop's link blue, which is unreadable on a dark banner.
+        self._auth_banner.setTextFormat(Qt.TextFormat.RichText)
+        self._auth_banner.setText(
+            f'{escape(message)} <a href="{LOGIN_LINK}" '
+            f'style="color: {self._auth_banner_text_color};">Log in...</a>'
+        )
+        self._auth_banner.show()
+
+    def _show_banner_error(self, message: str, *, timed: bool = True) -> None:
+        """Show an error in the banner. The text can quote the server: never markup.
+
+        Unless ``timed`` is False the error goes away by itself. Most are
+        about one moment (a message that was refused, an attempt that failed)
+        and used to stay until the tab was closed, covering the "Not logged
+        in" line and its link for as long.
+        """
+        self._auth_banner_shows_error = True
+        set_plain_text(self._auth_banner, message)
+        self._auth_banner.setStyleSheet(self._auth_banner_error_style)
+        self._auth_banner.show()
+        if timed:
+            self._banner_error_timer.start()
+        else:
+            self._banner_error_timer.stop()
+
+    def _clear_banner_error(self) -> None:
+        """Take an error out of the banner; the "Not logged in" line returns if it applies."""
+        self._banner_error_timer.stop()
+        if not self._auth_banner_shows_error:
+            return
+        if self._login_banner_message:
+            self._show_login_banner(self._login_banner_message)
+            return
+        self._auth_banner_shows_error = False
+        self._auth_banner.setStyleSheet(self._auth_banner_style)
+        self._auth_banner.hide()
+
+    def _on_auth_banner_link(self, href: str) -> None:
+        """The banner's only link is "Log in..."; nothing else is followed."""
+        if href == LOGIN_LINK:
+            self.login_requested.emit()
+
+    def _update_auth_banner_styles(self) -> None:
+        """(Re)build the banner's two looks from the current theme."""
+        theme = get_theme()
+        self._auth_banner_text_color = theme.chat_banner_text
+        self._auth_banner_style = f"""
+            QLabel {{
+                background-color: {theme.chat_banner_bg};
+                color: {theme.chat_banner_text};
+                border: 1px solid {theme.border};
+                border-radius: 3px;
+                padding: 4px 8px;
+                font-size: 11px;
+            }}
+        """
+        sc = QColor(theme.chat_system_message)
+        sc.setAlpha(50)
+        rgba = f"rgba({sc.red()}, {sc.green()}, {sc.blue()}, {sc.alpha()})"
+        self._auth_banner_error_style = f"""
+            QLabel {{
+                background-color: {rgba};
+                color: {theme.chat_system_message};
+                border: 1px solid {theme.chat_system_message};
+                border-radius: 3px;
+                padding: 4px 8px;
+                font-size: 11px;
+            }}
+        """
+        if self._auth_banner_shows_error:
+            self._auth_banner.setStyleSheet(self._auth_banner_error_style)
+        elif self._login_banner_message:
+            # Redraw the line (the link carries its color), shown or not
+            was_hidden = self._auth_banner.isHidden()
+            self._show_login_banner(self._login_banner_message)
+            self._auth_banner.setHidden(was_hidden)
+        else:
             self._auth_banner.setStyleSheet(self._auth_banner_style)
-            self._auth_banner.show()
+
+    def _show_notice(self, text: str) -> None:
+        """Show a confirmation line above the input for a few seconds."""
+        set_plain_text(self._notice_label, text)
+        self._notice_label.show()
+        self._notice_timer.start()
 
     def show_error(self, message: str) -> None:
         """Show an error message in the appropriate banner."""
         # Slow mode rejection — start the countdown timer in the input field
-        if "Slow mode" in message and "wait" in message.lower():
+        # (Twitch: "This room is in slow mode ... talk again in 5 seconds.")
+        lowered = message.lower()
+        if "slow mode" in lowered and ("wait" in lowered or "talk again" in lowered):
             self._handle_slow_mode_rejection(message)
             return
+        # Error text can quote the server, so it is shown as plain text.
         # For YouTube restriction errors, show the banner with "Open in Browser" button
         if (
             self.livestream
@@ -1281,37 +1698,48 @@ class ChatWidget(QWidget, ChatSearchMixin):
         ):
             # Extract just the restriction message (before "Use browser")
             restriction_msg = message.split(". Use browser")[0]
-            self._restriction_label.setText(restriction_msg)
+            set_plain_text(self._restriction_label, restriction_msg)
             self._restriction_banner.show()
             self._auth_banner.hide()
         else:
-            self._auth_banner.setText(message)
-            self._auth_banner.setStyleSheet(self._auth_banner_error_style)
-            self._auth_banner.show()
+            self._show_banner_error(message)
             self._restriction_banner.hide()
 
     def _handle_slow_mode_rejection(self, message: str) -> None:
         """Handle a slow mode rejection by starting the countdown in the input field."""
         import re as _re
 
-        # Try to extract seconds from the error message (e.g. "wait 15s")
-        m = _re.search(r"(\d+)s", message)
+        # Try to extract seconds from the error message ("wait 15s", "in 5 seconds")
+        m = _re.search(r"(\d+)\s*s(?:ec(?:ond)?s?)?\b", message)
         seconds = int(m.group(1)) if m else (self._room_state.slow if self._room_state else 0)
 
         if seconds > 0:
             # Start (or restart) the slow mode countdown
-            self._slow_mode_remaining = seconds
-            self._input.setEnabled(False)
-            self._send_button.setEnabled(False)
-            self._input.setPlaceholderText(f"Slow mode ({self._slow_mode_remaining}s)...")
-            self._slow_mode_timer.start()
+            self._start_slow_mode_countdown(seconds)
         else:
             # No known interval — show a brief error in the placeholder
             self._input.setPlaceholderText("Slow mode active \u2014 wait before sending...")
-            self._input.setEnabled(False)
-            self._send_button.setEnabled(False)
+            self._lock_input_for_slow_mode()
             # Re-enable after a conservative 10s default
             QTimer.singleShot(10_000, self._restore_input_after_slow_mode)
+
+    def _start_slow_mode_countdown(self, seconds: int) -> None:
+        """Lock the input for ``seconds`` and count down in its placeholder."""
+        self._slow_mode_remaining = seconds
+        self._lock_input_for_slow_mode()
+        self._input.setPlaceholderText(f"Slow mode ({self._slow_mode_remaining}s)...")
+        self._slow_mode_timer.start()
+
+    def _lock_input_for_slow_mode(self) -> None:
+        if self._input.isEnabled():
+            # Disabling a widget drops keyboard focus; remember to give it back.
+            self._slow_mode_had_focus = self._input.hasFocus()
+        self._input.setEnabled(False)
+        self._send_button.setEnabled(False)
+
+    def _open_link(self, url: str) -> None:
+        """Open a link from one of this widget's labels in the browser."""
+        open_url(url)
 
     def _open_chat_in_browser(self) -> None:
         """Open the YouTube chat popout in the default browser."""
@@ -1321,11 +1749,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
         # Get the video ID from the livestream
         video_id = getattr(self.livestream, "video_id", None)
         if video_id:
-            url = f"https://www.youtube.com/live_chat?is_popout=1&v={video_id}"
-            try:
-                webbrowser.open(url)
-            except Exception as e:
-                logger.error(f"Failed to open YouTube chat URL: {e}")
+            open_url(f"https://www.youtube.com/live_chat?is_popout=1&v={video_id}")
 
     def set_image_store(self, store: EmoteCache) -> None:
         """Set the shared image store on the delegate and completer."""
@@ -1467,7 +1891,12 @@ class ChatWidget(QWidget, ChatSearchMixin):
         self._list_view.viewport().update()
 
     def invalidate_message_layout(self) -> None:
-        """Force relayout after message content changes (e.g. backfilled emotes)."""
+        """Force relayout after message content changes (e.g. backfilled emotes).
+
+        Also needed after any setting that changes how tall a row is: the
+        delegate caches row heights, and layoutChanged alone reuses them, so
+        text is painted with the new setting into rows sized for the old one.
+        """
         self._delegate.invalidate_size_cache()
         self._model.layoutChanged.emit()
         self.repaint_messages()
@@ -1483,6 +1912,63 @@ class ChatWidget(QWidget, ChatSearchMixin):
     def clear(self) -> None:
         """Clear all messages."""
         self._model.clear_messages()
+
+    def cleanup(self) -> None:
+        """Wind the widget down. ChatWindow calls this just before deleteLater().
+
+        Nothing here is required for a safe teardown: fetches run on threads
+        the widget does not own, and their results are dropped once it is
+        gone. This only stops work that has no audience any more, right away
+        instead of at the next pass through the event loop.
+        """
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+
+        # Results of fetches still in flight have nowhere to go
+        self._background.cancel_all()
+        self._link_preview_cache.cancel()
+        self._link_tooltip = None
+
+        timers: list[QTimer | None] = [
+            self._scroll_pause_timer,
+            self._countdown_timer,
+            self._slow_mode_timer,
+            self._title_refresh_timer,
+            self._card_hover_timer,
+            self._hype_train_timer,
+            self._hype_train_auto_hide_timer,
+            self._raid_auto_hide_timer,
+            self._resize_timer,
+            getattr(self, "_reconnect_timer", None),
+            self._notice_timer,
+            self._banner_error_timer,
+            self._input._check_timer,
+            self._input._green_timer,
+        ]
+        for timer in timers:
+            if timer is not None:
+                timer.stop()
+
+        if self._gif_timer is not None:
+            try:
+                self._gif_timer.tick.disconnect(self.on_gif_tick)
+            except Exception:
+                pass
+            self._gif_timer = None
+
+        if self._active_user_card:
+            try:
+                self._active_user_card.close()
+            except RuntimeError:
+                pass  # C++ object already deleted
+            self._active_user_card = None
+
+        for dialog in list(self._history_dialogs):
+            try:
+                dialog.close()
+            except RuntimeError:
+                pass  # C++ object already deleted
 
     def _get_char_limit(self) -> int:
         """Return the character limit for the current platform."""
@@ -1511,27 +1997,33 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
     def _on_send(self) -> None:
         """Handle send button/enter key."""
-        text = self._input.text().strip()
-        if text:
-            self._input.add_to_history(text)
-            # Track emote usage for autocomplete sorting
-            emote_map = self._emote_completer._emote_map
-            if emote_map:
-                for word in text.split():
-                    if word in emote_map:
-                        self._emote_completer.record_usage(word)
-            reply_id = self._reply_to_msg.id if self._reply_to_msg else ""
-            self.message_sent.emit(self.channel_key, text, reply_id)
-            self._input.clear()
-            self._input._corrected_words.clear()
-            self._cancel_reply()
-            # Start slow mode countdown if active
-            if self._room_state and self._room_state.slow > 0:
-                self._slow_mode_remaining = self._room_state.slow
-                self._input.setEnabled(False)
-                self._send_button.setEnabled(False)
-                self._input.setPlaceholderText(f"Slow mode ({self._slow_mode_remaining}s)...")
-                self._slow_mode_timer.start()
+        text = sanitize_outgoing(self._input.text())
+        if not text:
+            return
+        if self._disconnected:
+            # The connection would drop it. Leave the text where it is and
+            # say why nothing happened, rather than clearing the box as if
+            # the message had gone out.
+            self._show_offline_notice()
+            return
+        self._input.add_to_history(text)
+        # Track emote usage for autocomplete sorting
+        emote_map = self._emote_completer._emote_map
+        if emote_map:
+            for word in text.split():
+                if word in emote_map:
+                    self._emote_completer.record_usage(word)
+        reply_id = self._reply_to_msg.id if self._reply_to_msg else ""
+        self._last_send_at = time.monotonic()
+        self.message_sent.emit(self.channel_key, text, reply_id)
+        self._input.clear()
+        self._input._corrected_words.clear()
+        self._cancel_reply()
+        # Start slow mode countdown if active. _slow_mode_exempt reflects the
+        # badges seen on our earlier messages here; for the first one the echo
+        # has not arrived yet, and add_messages() lifts the lock when it does.
+        if self._room_state and self._room_state.slow > 0 and not self._slow_mode_exempt:
+            self._start_slow_mode_countdown(self._room_state.slow)
 
     def _slow_mode_tick(self) -> None:
         """Tick the slow mode countdown timer."""
@@ -1553,6 +2045,16 @@ class ChatWidget(QWidget, ChatSearchMixin):
                 self._input.setPlaceholderText(f"Whisper to {self._dm_partner_name}...")
             else:
                 self._input.setPlaceholderText("Send a message...")
+            # Hand focus back if the lock took it and it has not gone to
+            # another window or tab in the meantime.
+            focus = QApplication.focusWidget()
+            if (
+                self._slow_mode_had_focus
+                and self.isVisible()
+                and (focus is None or self.isAncestorOf(focus))
+            ):
+                self._input.setFocus()
+        self._slow_mode_had_focus = False
 
     def _is_at_bottom(self) -> bool:
         """Check if the view is scrolled to the bottom."""
@@ -1605,8 +2107,6 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
     def _on_context_menu(self, pos: QPoint) -> None:
         """Show context menu on right-click."""
-        from PySide6.QtWidgets import QMenu
-
         index = self._list_view.indexAt(pos)
         menu = QMenu(self)
 
@@ -1621,14 +2121,12 @@ class ChatWidget(QWidget, ChatSearchMixin):
         if index.isValid():
             message = index.data(MessageRole)
             if message and isinstance(message, ChatMessage):
-                user_menu = UserContextMenu(message.user, self.settings, parent=self)
-                user_menu.nickname_changed.connect(self._on_nickname_changed)
-                user_menu.note_changed.connect(self._on_note_changed)
+                user_menu = self._make_user_menu(message.user, menu)
                 for action in user_menu.actions():
                     menu.addAction(action)
 
                 # "Reply" option (requires auth, not for system messages)
-                if self._authenticated and not message.is_system:
+                if self._can_reply_to(message):
                     menu.addSeparator()
                     reply_action = menu.addAction(f"Reply to @{message.user.display_name}")
                     reply_action.triggered.connect(
@@ -1653,6 +2151,41 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
         if not menu.isEmpty():
             menu.exec(self._list_view.viewport().mapToGlobal(pos))
+        # A fresh menu is built for every click; without this each one stayed
+        # alive as a hidden child of the widget until the tab closed.
+        menu.deleteLater()
+
+    def _make_user_menu(self, user: ChatUser, parent: QWidget) -> UserContextMenu:
+        """Build the per-user actions. Owned by ``parent``, so it goes when that does."""
+        user_menu = UserContextMenu(user, self.settings, parent=parent)
+        user_menu.nickname_changed.connect(self._on_nickname_changed)
+        user_menu.note_changed.connect(self._on_note_changed)
+        name = user.display_name
+        user_menu.user_blocked.connect(lambda _key: self._on_user_blocked(name))
+        user_menu.user_unblocked.connect(lambda _key: self._on_user_unblocked(name))
+        return user_menu
+
+    def _on_user_blocked(self, display_name: str) -> None:
+        """Confirm a block, which otherwise changes nothing the user can see."""
+        # What is already on screen stays; only later messages are dropped.
+        self._show_notice(
+            f"Blocked {display_name}. New messages from them are hidden. "
+            "To undo: Preferences > Chat > Blocked Users."
+        )
+        self._save_settings()
+
+    def _on_user_unblocked(self, display_name: str) -> None:
+        self._show_notice(f"Unblocked {display_name}.")
+        self._save_settings()
+
+    def _can_reply_to(self, message: ChatMessage) -> bool:
+        """Whether "Reply" makes sense for ``message``."""
+        if not self._authenticated or message.is_system:
+            return False
+        # Our own messages are shown from a local echo whose id is made up
+        # here, not issued by the platform. Naming it as the parent of a
+        # reply gets the reply rejected.
+        return message.user.id != "self"
 
     def _on_nickname_changed(self, user_key: str, nickname: str) -> None:
         """Handle nickname change — invalidate delegate cache and save settings."""
@@ -1915,8 +2448,8 @@ class ChatWidget(QWidget, ChatSearchMixin):
             self._hype_train_auto_hide_timer.stop()
 
         if event.type in ("begin", "progress"):
-            self._hype_train_level_label.setText(
-                f"\U0001f682 Hype Train \u2014 Level {event.level}"
+            set_plain_text(
+                self._hype_train_level_label, f"\U0001f682 Hype Train \u2014 Level {event.level}"
             )
             self._hype_train_progress.setMaximum(max(event.goal, 1))
             self._hype_train_progress.setValue(min(event.total, event.goal))
@@ -1926,8 +2459,9 @@ class ChatWidget(QWidget, ChatSearchMixin):
             self._hype_train_banner.show()
         elif event.type == "end":
             self._hype_train_timer.stop()
-            self._hype_train_level_label.setText(
-                f"\U0001f682 Hype Train Complete! Level {event.level}"
+            set_plain_text(
+                self._hype_train_level_label,
+                f"\U0001f682 Hype Train Complete! Level {event.level}",
             )
             self._hype_train_progress.setMaximum(1)
             self._hype_train_progress.setValue(1)
@@ -1976,7 +2510,8 @@ class ChatWidget(QWidget, ChatSearchMixin):
         count = raid_msg.raid_viewer_count
         self._raid_base_text = f"\U0001f6a8 {raider} is raiding with {count:,} viewers!"
         self._raid_remaining = 120
-        self._raid_label.setText(f"{self._raid_base_text}  ({self._raid_remaining}s)")
+        # The raider's name is theirs to choose: plain text, never markup
+        set_plain_text(self._raid_label, f"{self._raid_base_text}  ({self._raid_remaining}s)")
         self._raid_banner.show()
         if self._raid_auto_hide_timer:
             self._raid_auto_hide_timer.stop()
@@ -1991,7 +2526,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
         if self._raid_remaining <= 0:
             self._dismiss_raid_banner()
             return
-        self._raid_label.setText(f"{self._raid_base_text}  ({self._raid_remaining}s)")
+        set_plain_text(self._raid_label, f"{self._raid_base_text}  ({self._raid_remaining}s)")
 
     def _dismiss_raid_banner(self) -> None:
         """Dismiss the raid banner."""
@@ -2002,7 +2537,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
     def _start_reply(self, message: ChatMessage) -> None:
         """Enter reply mode for the given message."""
         self._reply_to_msg = message
-        self._reply_label.setText(f"Replying to @{message.user.display_name}")
+        set_plain_text(self._reply_label, f"Replying to @{message.user.display_name}")
         self._reply_widget.show()
         self._input.setFocus()
 
@@ -2038,10 +2573,11 @@ class ChatWidget(QWidget, ChatSearchMixin):
                 if self.livestream.game:
                     cat_url = self.livestream.category_url
                     game_escaped = html.escape(self.livestream.game)
-                    if cat_url:
+                    # The URL is built from the platform's category slug
+                    if is_web_url(cat_url):
                         category_html = (
                             f" &nbsp;\u00b7&nbsp; \U0001f3ae "
-                            f'<a href="{cat_url}" style="font-size: 10px; '
+                            f'<a href="{escape(cat_url)}" style="font-size: 10px; '
                             f'color: #6db3f2; text-decoration: none;">'
                             f"{game_escaped}</a>"
                         )
@@ -2054,7 +2590,9 @@ class ChatWidget(QWidget, ChatSearchMixin):
                     f"{meta_html}</span>{category_html}"
                 )
             self._title_banner.setText(html_title)
-            self._title_banner.setToolTip(title)  # Full title on hover (plain text)
+            # Full title on hover. Qt would render a title that looks like
+            # HTML as HTML, so it is wrapped to display literally.
+            self._title_banner.setToolTip(plain_tooltip(title))
             self._title_banner.show()
         else:
             self._title_banner.hide()
@@ -2113,11 +2651,12 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
         month_word = "month" if months == 1 else "months"
         url = f"https://twitch.tv/{channel_login}"
-        link = (
-            f'<a href="{url}" style="color: #bf94ff; text-decoration: underline;">'
-            f"Share on Twitch \u2197</a>"
-        )
-        text = f"\u2b50 It's your {months} {month_word} sub anniversary! &nbsp;\u2014&nbsp; {link}"
+        text = f"\u2b50 It's your {escape(months)} {month_word} sub anniversary!"
+        if is_web_url(url):
+            text += (
+                f' &nbsp;\u2014&nbsp; <a href="{escape(url)}" '
+                f'style="color: #bf94ff; text-decoration: underline;">Share on Twitch \u2197</a>'
+            )
 
         self._sub_anniversary_label.setText(text)
         self._sub_anniversary_banner.show()
@@ -2140,12 +2679,12 @@ class ChatWidget(QWidget, ChatSearchMixin):
             command = url[4:]  # Remove "cmd:" prefix
             # Normalize Unicode fancy text (italic/bold/script) to plain ASCII
             command = unicodedata.normalize("NFKC", command)
-            self._input.setText(command)
+            # Replaces the draft, but as an undoable edit: Ctrl+Z brings back
+            # whatever was being typed.
+            self._input.replace_text(command)
             self._input.setFocus()
         elif url.startswith("http"):
-            import threading
-
-            threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+            open_url(url)
 
     def update_livestream(self, livestream: Livestream) -> None:
         """Update the livestream data and refresh the title."""
@@ -2186,16 +2725,20 @@ class ChatWidget(QWidget, ChatSearchMixin):
             "merch": "\U0001f455",  # T-shirt
         }
 
+        # Names and URLs come from the streamer's profile. Only http(s) links
+        # are shown, and safe_link() escapes both parts, so a crafted value
+        # can neither break out of the href nor point at a local file.
         links = []
         for platform, url in self._socials.items():
+            if not is_web_url(url):
+                continue
             icon = social_icons.get(platform.lower(), "\U0001f517")  # Link emoji default
-            label = platform.capitalize()
-            links.append(f'{icon} <a href="{url}">{label}</a>')
+            links.append(f"{icon} {safe_link(url, platform.capitalize())}")
 
         # Globe icon linking to channel page (always present)
         channel_url = self.livestream.channel_url if self.livestream else ""
-        if channel_url:
-            links.append(f'\U0001f310 <a href="{channel_url}">Channel</a>')
+        if is_web_url(channel_url):
+            links.append(f"\U0001f310 {safe_link(channel_url, 'Channel')}")
 
         if links:
             self._socials_banner.setText("  ".join(links))
@@ -2208,22 +2751,31 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
         Note: If user has dismissed a banner, re-enabling the setting will show it again
         (resets the dismissed state for that banner type).
+
+        This runs on every widget for every settings change, so "re-enabling"
+        has to mean the setting actually went from off to on. Resetting
+        whenever it was merely on brought dismissed banners back in every tab
+        each time any unrelated option was toggled.
         """
         self._update_banner_style()
 
         # Update title visibility - re-enabling in settings resets dismissed state
         if self.settings.show_stream_title:
-            self._title_dismissed = False
+            if not self._seen_show_title:
+                self._title_dismissed = False
             self._update_stream_title()
         else:
             self._title_banner.hide()
+        self._seen_show_title = self.settings.show_stream_title
 
         # Update socials visibility - re-enabling in settings resets dismissed state
         if self.settings.show_socials_banner:
-            self._socials_dismissed = False
+            if not self._seen_show_socials:
+                self._socials_dismissed = False
             self._update_socials_banner()
         else:
             self._socials_banner.hide()
+        self._seen_show_socials = self.settings.show_socials_banner
 
         # Update sub anniversary visibility
         if self.settings.show_sub_anniversary_banner:
@@ -2239,21 +2791,25 @@ class ChatWidget(QWidget, ChatSearchMixin):
             if self._slow_mode_timer.isActive():
                 self._restore_input_after_slow_mode()
 
-        # Slow mode newly discovered (e.g. from first send response) — start countdown
-        # if we just sent a message (input is empty) and timer isn't already running
+        # Slow mode newly discovered. Only a message we actually sent starts
+        # the countdown: YouTube reveals the interval in the response to the
+        # first send. Merely learning the room is slow (the room state at
+        # join, a moderator switching it on) must not lock an input the user
+        # has not used.
         old_slow = self._room_state.slow if self._room_state else 0
+        since_send = (
+            time.monotonic() - self._last_send_at if self._last_send_at is not None else None
+        )
         if (
             state.slow > 0
             and old_slow == 0
             and not self._slow_mode_timer.isActive()
-            and not self._input.text().strip()
             and self._authenticated
+            and not self._slow_mode_exempt
+            and since_send is not None
+            and since_send < min(state.slow, _SLOW_MODE_SEND_WINDOW)
         ):
-            self._slow_mode_remaining = state.slow
-            self._input.setEnabled(False)
-            self._send_button.setEnabled(False)
-            self._input.setPlaceholderText(f"Slow mode ({self._slow_mode_remaining}s)...")
-            self._slow_mode_timer.start()
+            self._start_slow_mode_countdown(math.ceil(state.slow - since_send))
 
         self._room_state = state
         parts: list[str] = []
@@ -2376,11 +2932,35 @@ class ChatWidget(QWidget, ChatSearchMixin):
                 border: none;
             }}
 
-            /* Connecting indicator */
+            /* Connection status: connecting, reconnect countdown, gave up */
+            #chat_connection_status {{
+                background-color: {theme.chat_bg};
+            }}
             #chat_connecting {{
                 background-color: {theme.chat_bg};
                 color: {theme.text_muted};
                 font-size: 13px;
+            }}
+            #chat_reconnect_btn {{
+                background-color: {theme.accent};
+                color: {accent_text};
+                border: none;
+                border-radius: 4px;
+                padding: 5px 14px;
+                font-size: 12px;
+            }}
+            #chat_reconnect_btn:hover {{
+                background-color: {theme.accent_hover};
+            }}
+
+            /* Confirmation line above the input ("Blocked ...") */
+            #chat_notice {{
+                background-color: {theme.chat_banner_bg};
+                color: {theme.chat_banner_text};
+                border: 1px solid {theme.border};
+                border-radius: 3px;
+                padding: 4px 8px;
+                font-size: 11px;
             }}
 
             /* New messages button */
@@ -2465,6 +3045,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
         # Update banners AFTER main stylesheet to prevent cascade override
         self._title_banner.applyBannerStyle(theme.chat_banner_bg, theme.chat_banner_text)
         self._socials_banner.applyBannerStyle(theme.chat_banner_bg, theme.chat_banner_text)
+        self._update_auth_banner_styles()
 
         # Update delegate theme and force repaint to show new colors
         self._delegate.apply_theme()
@@ -2478,8 +3059,16 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
     def _show_settings_menu(self) -> None:
         """Show a popup menu with quick chat toggles."""
-        from PySide6.QtWidgets import QMenu
+        menu = self._build_settings_menu()
+        # Show menu above the button
+        btn = self._settings_button
+        pos = btn.mapToGlobal(btn.rect().topLeft())
+        pos.setY(pos.y() - menu.sizeHint().height())
+        menu.exec(pos)
+        menu.deleteLater()  # built anew for every click
 
+    def _build_settings_menu(self) -> QMenu:
+        """Build the gear menu: quick chat toggles and the way to the rest."""
         theme = get_theme()
         menu = QMenu(self)
         menu.setStyleSheet(f"""
@@ -2496,7 +3085,8 @@ class ChatWidget(QWidget, ChatSearchMixin):
             }}
         """)
 
-        # Name colors toggle
+        # Name colors toggle. One name for it everywhere: Preferences > Chat
+        # is worded to match this item.
         color_action = menu.addAction("Show Name Colors")
         color_action.setCheckable(True)
         color_action.setChecked(self.settings.use_platform_name_colors)
@@ -2577,43 +3167,39 @@ class ChatWidget(QWidget, ChatSearchMixin):
 
         menu.addSeparator()
 
-        more_action = menu.addAction("More Settings...")
+        # Opens the Preferences dialog on its Chat tab
+        more_action = menu.addAction("Chat Preferences...")
         more_action.triggered.connect(self.settings_clicked.emit)
-
-        # Show menu above the button
-        btn = self._settings_button
-        pos = btn.mapToGlobal(btn.rect().topLeft())
-        pos.setY(pos.y() - menu.sizeHint().height())
-        menu.exec(pos)
+        return menu
 
     def _toggle_name_colors(self, checked: bool) -> None:
         """Toggle user-defined name colors."""
         self.settings.use_platform_name_colors = checked
-        self._model.layoutChanged.emit()
+        self.invalidate_message_layout()
         self.settings_changed.emit()
 
     def _toggle_timestamps(self, checked: bool) -> None:
         """Toggle timestamp display."""
         self.settings.show_timestamps = checked
-        self._model.layoutChanged.emit()
+        self.invalidate_message_layout()
         self.settings_changed.emit()
 
     def _toggle_badges(self, checked: bool) -> None:
         """Toggle badge display."""
         self.settings.show_badges = checked
-        self._model.layoutChanged.emit()
+        self.invalidate_message_layout()
         self.settings_changed.emit()
 
     def _toggle_emotes(self, checked: bool) -> None:
         """Toggle emote display."""
         self.settings.show_emotes = checked
-        self._model.layoutChanged.emit()
+        self.invalidate_message_layout()
         self.settings_changed.emit()
 
     def _toggle_animate_emotes(self, checked: bool) -> None:
         """Toggle emote animation (static first frame when off)."""
         self.settings.animate_emotes = checked
-        self._model.layoutChanged.emit()
+        self.invalidate_message_layout()
         self.settings_changed.emit()
 
     def _toggle_spellcheck(self, checked: bool) -> None:
@@ -2682,7 +3268,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
                     return True
                 if new_size != self.settings.font_size:
                     self.settings.font_size = new_size
-                    self._model.layoutChanged.emit()
+                    self.invalidate_message_layout()
                     self.font_size_changed.emit(new_size)
                 return True
 
@@ -2701,16 +3287,11 @@ class ChatWidget(QWidget, ChatSearchMixin):
                         if name_rect.isValid() and name_rect.contains(event.pos()):
                             self._show_user_card(message.user, event.globalPos())
                             return True
-                        url = self._delegate._get_url_at_position(event.pos(), option, message)
+                        url = _clickable_url(self._delegate, event.pos(), option, message)
                         if url:
-                            try:
-                                webbrowser.open(url)
-                            except Exception as e:
-                                logger.error(f"Failed to open URL: {e}")
+                            open_url(url)
                             return True
-                        mention = self._delegate._get_mention_at_position(
-                            event.pos(), option, message
-                        )
+                        mention = self._mention_at(event.pos(), option, message)
                         if mention:
                             self._show_conversation(message.user.display_name, mention)
                             return True
@@ -2750,11 +3331,11 @@ class ChatWidget(QWidget, ChatSearchMixin):
                             self._card_hover_pos = event.globalPos()
                             self._card_hover_timer.start()
                         return False
-                    url = self._delegate._get_url_at_position(event.pos(), option, message)
+                    url = _clickable_url(self._delegate, event.pos(), option, message)
                     if url:
                         viewport.setCursor(Qt.CursorShape.PointingHandCursor)
                         return False
-                    mention = self._delegate._get_mention_at_position(event.pos(), option, message)
+                    mention = self._mention_at(event.pos(), option, message)
                     if mention:
                         viewport.setCursor(Qt.CursorShape.PointingHandCursor)
                         return False
@@ -2783,45 +3364,53 @@ class ChatWidget(QWidget, ChatSearchMixin):
                     # Check badges
                     badge = self._delegate._get_badge_at_position(event.pos(), option, message)
                     if badge:
-                        QToolTip.showText(tip_pos, badge.title or badge.name, viewport)
+                        self._link_tooltip = None
+                        QToolTip.showText(tip_pos, badge_tooltip(badge), viewport)
                         return True
 
                     # Check emotes
                     if message.emote_positions:
                         emote = self._delegate._get_emote_at_position(event.pos(), option, message)
                         if emote:
-                            providers = {
-                                "twitch": "Twitch",
-                                "kick": "Kick",
-                                "7tv": "7TV",
-                                "bttv": "BTTV",
-                                "ffz": "FFZ",
-                            }
-                            provider = providers.get(emote.provider, emote.provider)
-                            QToolTip.showText(
-                                tip_pos,
-                                f"{emote.name}\n({provider})",
-                                viewport,
-                            )
+                            self._link_tooltip = None
+                            QToolTip.showText(tip_pos, emote_tooltip(emote), viewport)
                             return True
 
-                    # Check URLs for link preview tooltips
-                    url = self._delegate._get_url_at_position(event.pos(), option, message)
+                    # Check URLs for link preview tooltips. Hovering fetches
+                    # the page, so a link a moderator removed is not fetched.
+                    url = _clickable_url(self._delegate, event.pos(), option, message)
                     if url:
-                        from urllib.parse import urlparse
-
-                        domain = urlparse(url).netloc
-                        title = self._link_preview_cache.get_or_fetch(url, parent=self)
-                        if title is None:
-                            QToolTip.showText(tip_pos, f"{domain}\nLoading...", viewport)
-                        elif title:
-                            QToolTip.showText(tip_pos, f"{title}\n{domain}", viewport)
-                        else:
-                            QToolTip.showText(tip_pos, domain, viewport)
+                        title = self._link_preview_cache.get_or_fetch(url)
+                        # Remembered so the tooltip can be replaced when the
+                        # title arrives, instead of saying "Loading..." until
+                        # the mouse leaves and comes back.
+                        self._link_tooltip = (url, tip_pos) if title is None else None
+                        QToolTip.showText(tip_pos, link_tooltip(_url_domain(url), title), viewport)
                         return True
+            self._link_tooltip = None
             QToolTip.hideText()
             return True
         return super().eventFilter(obj, event)
+
+    def _mention_at(
+        self, pos: QPoint, option: QStyleOptionViewItem, message: ChatMessage
+    ) -> str | None:
+        """The @mention under ``pos``, unless the message was moderated."""
+        if message.is_moderated:
+            return None
+        return self._delegate._get_mention_at_position(pos, option, message)
+
+    def _on_link_preview_ready(self, url: str) -> None:
+        """Swap the "Loading..." tooltip for the title that has just arrived."""
+        if self._link_tooltip is None or self._link_tooltip[0] != url:
+            return
+        _url, tip_pos = self._link_tooltip
+        self._link_tooltip = None
+        domain = _url_domain(url)
+        # Only if our "Loading..." tooltip is the one still on screen
+        if QToolTip.isVisible() and QToolTip.text() == link_tooltip(domain, None):
+            title = self._link_preview_cache.get_or_fetch(url)
+            QToolTip.showText(tip_pos, link_tooltip(domain, title), self._list_view.viewport())
 
     def _show_user_history(self, user: ChatUser) -> None:
         """Show a popup with all messages from this user in the current chat."""
@@ -3017,9 +3606,10 @@ class ChatWidget(QWidget, ChatSearchMixin):
         else:
             return
 
-        worker = AsyncTaskWorker(fetch, parent=self, error_log_level=_logging.DEBUG)
-
         def on_result(payload: Any) -> None:
+            # The card may have been closed and deleted while the fetch ran
+            if not shiboken6.isValid(card):
+                return
             result, pronouns, avatar_data = payload
             if platform == StreamPlatform.TWITCH:
                 if result:
@@ -3051,8 +3641,10 @@ class ChatWidget(QWidget, ChatSearchMixin):
             if avatar_data:
                 card.update_avatar(avatar_data)
 
-        worker.result_ready.connect(on_result)
-        worker.start()
+        # Not a QThread parented to this widget: closing the tab while one of
+        # those was still fetching destroyed a running thread, which aborts
+        # the process. See BackgroundCalls.
+        self._background.start(fetch, on_result, error_log_level=_logging.DEBUG)
 
     def _show_emote_picker(self) -> None:
         """Show the emote picker popup above the emote button."""
@@ -3074,13 +3666,15 @@ class ChatWidget(QWidget, ChatSearchMixin):
     def _insert_emote(self, emote_name: str) -> None:
         """Insert an emote name at the cursor position in the input."""
         current = self._input.text()
-        cursor_pos = self._input.cursorPosition()
+        # Qt's cursor position is a UTF-16 offset; indexing needs a Python one
+        cursor_pos = from_utf16_offset(current, self._input.cursorPosition())
         # Add space before if not at start and previous char isn't space
         prefix = " " if current and cursor_pos > 0 and current[cursor_pos - 1] != " " else ""
         suffix = " "
-        new_text = current[:cursor_pos] + prefix + emote_name + suffix + current[cursor_pos:]
-        self._input.setText(new_text)
-        self._input.setCursorPosition(cursor_pos + len(prefix) + len(emote_name) + len(suffix))
+        # insert() puts the text at the caret, leaves the caret after it, and
+        # keeps the edit on the undo stack; setText() would clear that stack.
+        self._input.deselect()
+        self._input.insert(prefix + emote_name + suffix)
         self._input.setFocus()
 
     # Search methods provided by ChatSearchMixin:
@@ -3119,7 +3713,8 @@ class UserHistoryDialog(QDialog, ChatSearchMixin):
         layout.setSpacing(0)
 
         # Header
-        self._header = QLabel(f"  {user.display_name} — {len(messages)} messages")
+        self._header = QLabel()
+        set_plain_text(self._header, f"  {user.display_name} — {len(messages)} messages")
         layout.addWidget(self._header)
         self._display_name = user.display_name
 
@@ -3286,7 +3881,7 @@ class UserHistoryDialog(QDialog, ChatSearchMixin):
 
         # Update header count
         count = self._model.rowCount()
-        self._header.setText(f"  {self._display_name} — {count} messages")
+        set_plain_text(self._header, f"  {self._display_name} — {count} messages")
 
         if was_at_bottom:
             self._list_view.scrollToBottom()
@@ -3367,6 +3962,7 @@ class UserHistoryDialog(QDialog, ChatSearchMixin):
                     return True
                 if new_size != self._settings.font_size:
                     self._settings.font_size = new_size
+                    self._delegate.invalidate_size_cache()
                     self._model.layoutChanged.emit()
                 return True
 
@@ -3380,12 +3976,9 @@ class UserHistoryDialog(QDialog, ChatSearchMixin):
                         option = QStyleOptionViewItem()
                         self._list_view.initViewItemOption(option)
                         option.rect = self._list_view.visualRect(index)
-                        url = self._delegate._get_url_at_position(event.pos(), option, message)
+                        url = _clickable_url(self._delegate, event.pos(), option, message)
                         if url:
-                            try:
-                                webbrowser.open(url)
-                            except Exception as e:
-                                logger.error(f"Failed to open URL: {e}")
+                            open_url(url)
                             return True
 
         # Cursor changes for URLs
@@ -3398,7 +3991,7 @@ class UserHistoryDialog(QDialog, ChatSearchMixin):
                     option = QStyleOptionViewItem()
                     self._list_view.initViewItemOption(option)
                     option.rect = self._list_view.visualRect(index)
-                    url = self._delegate._get_url_at_position(event.pos(), option, message)
+                    url = _clickable_url(self._delegate, event.pos(), option, message)
                     if url:
                         viewport.setCursor(Qt.CursorShape.PointingHandCursor)
                         return False
@@ -3434,7 +4027,10 @@ class ConversationDialog(QDialog, ChatSearchMixin):
         layout.setSpacing(0)
 
         # Header
-        self._header = QLabel(f"  {user_a_name} & {user_b_name} \u2014 {len(messages)} messages")
+        self._header = QLabel()
+        set_plain_text(
+            self._header, f"  {user_a_name} & {user_b_name} \u2014 {len(messages)} messages"
+        )
         layout.addWidget(self._header)
 
         # Search bar (hidden by default)
@@ -3608,7 +4204,9 @@ class ConversationDialog(QDialog, ChatSearchMixin):
         self._model.add_messages(convo_msgs)
 
         count = self._model.rowCount()
-        self._header.setText(f"  {self._user_a_name} & {self._user_b_name} \u2014 {count} messages")
+        set_plain_text(
+            self._header, f"  {self._user_a_name} & {self._user_b_name} \u2014 {count} messages"
+        )
 
         if was_at_bottom:
             self._list_view.scrollToBottom()
@@ -3685,6 +4283,7 @@ class ConversationDialog(QDialog, ChatSearchMixin):
                     return True
                 if new_size != self._settings.font_size:
                     self._settings.font_size = new_size
+                    self._delegate.invalidate_size_cache()
                     self._model.layoutChanged.emit()
                 return True
 
@@ -3698,12 +4297,9 @@ class ConversationDialog(QDialog, ChatSearchMixin):
                         option = QStyleOptionViewItem()
                         self._list_view.initViewItemOption(option)
                         option.rect = self._list_view.visualRect(index)
-                        url = self._delegate._get_url_at_position(event.pos(), option, message)
+                        url = _clickable_url(self._delegate, event.pos(), option, message)
                         if url:
-                            try:
-                                webbrowser.open(url)
-                            except Exception as e:
-                                logger.error(f"Failed to open URL: {e}")
+                            open_url(url)
                             return True
 
         # Cursor changes for URLs
@@ -3716,7 +4312,7 @@ class ConversationDialog(QDialog, ChatSearchMixin):
                     option = QStyleOptionViewItem()
                     self._list_view.initViewItemOption(option)
                     option.rect = self._list_view.visualRect(index)
-                    url = self._delegate._get_url_at_position(event.pos(), option, message)
+                    url = _clickable_url(self._delegate, event.pos(), option, message)
                     if url:
                         viewport.setCursor(Qt.CursorShape.PointingHandCursor)
                         return False
@@ -3759,7 +4355,8 @@ class ReplyThreadDialog(QDialog, ChatSearchMixin):
         layout.setSpacing(0)
 
         # Header
-        self._header = QLabel(f"  Reply thread \u2014 {len(thread_messages)} messages")
+        self._header = QLabel()
+        set_plain_text(self._header, f"  Reply thread \u2014 {len(thread_messages)} messages")
         layout.addWidget(self._header)
 
         # Search bar (hidden by default)
@@ -3858,7 +4455,7 @@ class ReplyThreadDialog(QDialog, ChatSearchMixin):
         self._model.add_messages(thread_msgs)
 
         count = self._model.rowCount()
-        self._header.setText(f"  Reply thread \u2014 {count} messages")
+        set_plain_text(self._header, f"  Reply thread \u2014 {count} messages")
 
         if was_at_bottom:
             self._list_view.scrollToBottom()
@@ -3990,6 +4587,7 @@ class ReplyThreadDialog(QDialog, ChatSearchMixin):
                     return True
                 if new_size != self._settings.font_size:
                     self._settings.font_size = new_size
+                    self._delegate.invalidate_size_cache()
                     self._model.layoutChanged.emit()
                 return True
 
@@ -4002,12 +4600,9 @@ class ReplyThreadDialog(QDialog, ChatSearchMixin):
                         option = QStyleOptionViewItem()
                         self._list_view.initViewItemOption(option)
                         option.rect = self._list_view.visualRect(index)
-                        url = self._delegate._get_url_at_position(event.pos(), option, message)
+                        url = _clickable_url(self._delegate, event.pos(), option, message)
                         if url:
-                            try:
-                                webbrowser.open(url)
-                            except Exception as e:
-                                logger.error(f"Failed to open URL: {e}")
+                            open_url(url)
                             return True
 
         if event.type() == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
@@ -4019,7 +4614,7 @@ class ReplyThreadDialog(QDialog, ChatSearchMixin):
                     option = QStyleOptionViewItem()
                     self._list_view.initViewItemOption(option)
                     option.rect = self._list_view.visualRect(index)
-                    url = self._delegate._get_url_at_position(event.pos(), option, message)
+                    url = _clickable_url(self._delegate, event.pos(), option, message)
                     if url:
                         viewport.setCursor(Qt.CursorShape.PointingHandCursor)
                         return False

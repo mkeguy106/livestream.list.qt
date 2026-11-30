@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import queue
 import threading
 import time
@@ -28,6 +29,7 @@ DISK_CACHE_EVICT_PERCENT = 0.2  # Evict 20% when over limit
 DOWNLOAD_PRIORITY_HIGH = 0
 DOWNLOAD_PRIORITY_LOW = 1
 MAX_EMOTE_DOWNLOAD_RETRIES = 2
+DOWNLOAD_RETRY_BLOCK_S = 60.0  # Pause after the retries run out, then start afresh
 CONCURRENT_EMOTE_DOWNLOADS = 10
 FRAME_CONVERT_BASE_BUDGET_MS = 4.0
 FRAME_CONVERT_MAX_BUDGET_MS = 8.0
@@ -142,6 +144,25 @@ def _is_nonempty_file(path: Path) -> bool:
         return path.exists() and path.stat().st_size > 0
     except OSError:
         return False
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write `data` to `path` so a reader never sees a half-written file.
+
+    A plain write that dies part-way (full disk, crash) leaves a truncated
+    image under the final name, and a cache file with content is trusted. The
+    bytes go to a sibling temp file first and are renamed into place.
+    """
+    tmp_path = path.with_name(path.name + ".tmp")
+    try:
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _decode_first_frame_image(data: bytes) -> QImage | None:
@@ -330,6 +351,10 @@ class _DiskCacheWorker(threading.Thread):
     def enqueue_write(self, path: Path, data: bytes) -> None:
         self._queue.put(("write", path, data))
 
+    def enqueue_touch(self, path: Path) -> None:
+        """Mark a file as just used, so oldest-first eviction keeps it."""
+        self._queue.put(("touch", path, None))
+
     def enqueue_enforce(self) -> None:
         self._queue.put(("enforce", None, None))
 
@@ -381,13 +406,23 @@ class _DiskCacheWorker(threading.Thread):
             if kind == "stop":
                 return
             if kind == "write" and path and data is not None:
+                # Replacing a file frees its old bytes; count only the difference.
                 try:
-                    path.write_bytes(data)
+                    old_size = path.stat().st_size
+                except OSError:
+                    old_size = 0
+                try:
+                    _atomic_write_bytes(path, data)
                 except Exception as e:
                     self._logger.debug(f"Failed to write disk cache file: {e}")
                 else:
-                    self._total_size_bytes += len(data)
+                    self._total_size_bytes += len(data) - old_size
                 self._run_eviction_if_needed()
+            elif kind == "touch" and path:
+                try:
+                    os.utime(path)
+                except OSError:
+                    pass  # Evicted or cleared since it was read
             elif kind == "enforce":
                 self._run_eviction_if_needed()
 
@@ -467,6 +502,7 @@ class EmoteCache(QObject):
         self._cache_dir = _get_cache_dir()
         self._pending_download: set[str] = set()  # Keys currently being downloaded
         self._pending_decode: set[str] = set()  # Keys currently being decoded from disk
+        self._pending_decode_paths: dict[str, Path] = {}  # ...and the file each is read from
         self._loader: EmoteLoaderWorker | None = None
         self._download_queue: list[tuple[str, str, int]] = []
         self._download_attempts: dict[tuple[str, str], int] = {}
@@ -474,6 +510,14 @@ class EmoteCache(QObject):
         self._last_download_url: dict[str, str] = {}
         self._download_blocked_until: dict[tuple[str, str], float] = {}
         self._no_animation: set[str] = set()
+        # Keys whose cached image is known to have a single frame. Paint asks
+        # for animation frames on every repaint; without this the answer "there
+        # are none" is rediscovered each time by re-reading the file.
+        self._static_keys: set[str] = set()
+        # What request() asked for while a key was loading from disk, so a
+        # cache file that turns out to be undecodable can be downloaded again.
+        self._disk_load_requests: dict[str, tuple[str, int, str | None, bool]] = {}
+        self._stopped = False
         self._last_access: dict[str, float] = {}
         self._disk_cache_mb = DEFAULT_DISK_CACHE_MB
         self._disk_lock = threading.Lock()
@@ -489,8 +533,9 @@ class EmoteCache(QObject):
         self._frame_convert_last_log = 0.0
         self._disk_loader: EmoteDiskLoaderWorker | None = None
 
-        # Queue for decoding downloaded emotes on main thread (avoids freeze)
-        self._decode_queue: deque[tuple[str, bytes]] = deque()
+        # Queue for decoding emotes on main thread (avoids freeze). The path is
+        # set for bytes read back from the disk cache, None for downloads.
+        self._decode_queue: deque[tuple[str, bytes, Path | None]] = deque()
         self._decode_timer = QTimer(self)
         self._decode_timer.setInterval(8)  # Fast processing (8ms interval)
         self._decode_timer.timeout.connect(self._process_decode_queue)
@@ -577,11 +622,21 @@ class EmoteCache(QObject):
         return key in self._animated
 
     def has_animation_data(self, key: str) -> bool:
-        """Check if we have animation-aware data for this key.
+        """Check if this key may have animation frames to load.
 
-        Returns True if the key is in the animated dict or has a raw file on disk.
-        Returns False if we only have a legacy PNG cache (needs re-download for
-        animation detection).
+        Returns True if the key is in the animated dict or has a raw file on
+        disk that has not been found to be a single-frame image. Returns False
+        for a known static image, and if we only have a legacy PNG cache.
+        """
+        if key in self._static_keys:
+            return False
+        return self._has_original_bytes(key)
+
+    def _has_original_bytes(self, key: str) -> bool:
+        """True if the image is held in its original format (not a legacy PNG).
+
+        Unlike has_animation_data this stays True for a static image: it says
+        the emote does not need downloading again to learn whether it animates.
         """
         if key in self._animated:
             return True
@@ -596,7 +651,7 @@ class EmoteCache(QObject):
         """
         if key in self._animated:
             return True
-        if key in self._no_animation:
+        if key in self._no_animation or key in self._static_keys:
             return False
         raw_filename = _cache_key_to_raw_filename(key)
         raw_path = self._cache_dir / raw_filename
@@ -610,7 +665,7 @@ class EmoteCache(QObject):
 
     def request_animation_frames(self, key: str) -> None:
         """Decode animation frames in the background if raw data is available."""
-        if key in self._animated:
+        if key in self._animated or key in self._static_keys or self._stopped:
             return
         raw_filename = _cache_key_to_raw_filename(key)
         raw_path = self._cache_dir / raw_filename
@@ -644,7 +699,7 @@ class EmoteCache(QObject):
         # Check disk - static PNG
         filename = _cache_key_to_filename(key)
         disk_path = self._cache_dir / filename
-        if disk_path.exists():
+        if _is_nonempty_file(disk_path):
             self._request_disk_load(key, disk_path)
             return None
 
@@ -688,10 +743,11 @@ class EmoteCache(QObject):
             animated = False
         if self.has_in_memory(key):
             return
-        if self.is_pending(key):
+        if self.is_pending(key) or self._stopped:
             return
-        if self.has(key) and not (animated and not self.has_animation_data(key)):
+        if self.has(key) and not (animated and not self._has_original_bytes(key)):
             # Trigger async disk load (non-blocking)
+            self._disk_load_requests[key] = (url, priority, fallback_url, animated)
             self.get(key)
             return
         self.mark_pending(key)
@@ -702,18 +758,29 @@ class EmoteCache(QObject):
     def _queue_download(
         self, key: str, url: str, priority: int, fallback_url: str | None = None
     ) -> None:
-        """Queue a download with retry/fallback metadata."""
+        """Queue a download with retry/fallback metadata.
+
+        Callers mark the key pending first. Every path that queues nothing
+        clears that mark again: a key left pending is never requested again.
+        """
         if not url:
+            self.clear_pending(key)
             return
 
         attempt_key = (key, url)
-        blocked_until = self._download_blocked_until.get(attempt_key, 0)
-        if blocked_until > time.monotonic():
-            return
+        blocked_until = self._download_blocked_until.get(attempt_key)
+        if blocked_until is not None:
+            if blocked_until > time.monotonic():
+                self.clear_pending(key)
+                return
+            # The pause is over. Forget the old failures, or the attempt count
+            # would send this straight back into another pause.
+            del self._download_blocked_until[attempt_key]
+            self._download_attempts.pop(attempt_key, None)
         attempts = self._download_attempts.get(attempt_key, 0)
         if attempts >= MAX_EMOTE_DOWNLOAD_RETRIES:
             logger.debug(f"Skipping download for {key} (attempts exceeded): {url}")
-            self._download_blocked_until[attempt_key] = time.monotonic() + 60
+            self._download_blocked_until[attempt_key] = time.monotonic() + DOWNLOAD_RETRY_BLOCK_S
             self.clear_pending(key)
             return
 
@@ -725,6 +792,13 @@ class EmoteCache(QObject):
 
     def _start_downloads(self) -> None:
         """Start or continue the emote loader worker."""
+        if self._stopped:
+            # A retry timer or a late repaint during shutdown must not start a
+            # thread that nothing will stop.
+            for key, _url, _priority in self._download_queue:
+                self.clear_pending(key)
+            self._download_queue.clear()
+            return
         if self._loader and self._loader.isRunning():
             # Worker is running; enqueue items directly
             for key, url, priority in self._download_queue:
@@ -749,7 +823,7 @@ class EmoteCache(QObject):
         if not data:
             self._handle_download_failure(key, "empty")
             return
-        self._decode_queue.append((key, data))
+        self._decode_queue.append((key, data, None))
         if not self._decode_timer.isActive():
             self._decode_timer.start()
 
@@ -759,28 +833,42 @@ class EmoteCache(QObject):
         budget_ms = 30.0
 
         while self._decode_queue:
-            key, data = self._decode_queue.popleft()
+            key, data, disk_path = self._decode_queue.popleft()
 
             result = _decode_image_data(data)
-            if result is None:
-                self._handle_download_failure(key, "decode")
+            pixmap = QPixmap.fromImage(result[0]) if result else None
+            if result is None or pixmap is None or pixmap.isNull():
+                if disk_path is not None:
+                    self._handle_disk_decode_failure(key, disk_path)
+                else:
+                    self._handle_download_failure(key, "decode")
                 continue
 
-            image, is_animated = result
-            pixmap = QPixmap.fromImage(image)
-            if pixmap.isNull():
-                self._handle_download_failure(key, "decode")
-                continue
-
+            is_animated = result[1]
             if is_animated:
-                self._no_animation.discard(key)
+                self._static_keys.discard(key)
             else:
-                last_url = self._last_download_url.get(key)
-                if last_url and self._is_fallback_url(key, last_url):
-                    self._no_animation.add(key)
-            # Store original bytes directly — skip PNG re-encode
-            self.put(key, pixmap, raw_data=data)
-            self._clear_download_attempts(key)
+                self._static_keys.add(key)
+
+            if disk_path is not None:
+                # Already on disk: writing the same bytes back would only churn
+                # the file and count its size a second time. Refresh its mtime
+                # instead, which is what oldest-first eviction goes by.
+                self._disk_load_requests.pop(key, None)
+                self._disk_worker.enqueue_touch(disk_path)
+                self._put_memory(key, pixmap)
+                self._pending_download.discard(key)
+                self.emote_loaded.emit(key)
+            else:
+                if is_animated:
+                    self._no_animation.discard(key)
+                else:
+                    last_url = self._last_download_url.get(key)
+                    if last_url and self._is_fallback_url(key, last_url):
+                        self._no_animation.add(key)
+                # Store original bytes directly — skip PNG re-encode
+                self.put(key, pixmap, raw_data=data)
+                self._clear_download_attempts(key)
 
             elapsed_ms = (time.monotonic() - start_time) * 1000
             if elapsed_ms >= budget_ms:
@@ -864,19 +952,45 @@ class EmoteCache(QObject):
                 f"{key} due to {reason}"
             )
             self._schedule_retry(key, url, delay_ms=delay_ms)
+            return
+
+        # Out of retries. Pause this URL so repaints stop asking for it; the
+        # attempts start afresh once the pause is over (see _queue_download).
+        self._download_blocked_until[attempt_key] = time.monotonic() + DOWNLOAD_RETRY_BLOCK_S
+
+    def _handle_disk_decode_failure(self, key: str, path: Path) -> None:
+        """Drop a cache file that cannot be decoded and fetch the image again.
+
+        A file with content is trusted as a cache hit, so a damaged one (a
+        truncated write, filesystem corruption) would otherwise be loaded and
+        fail on every request, with nothing ever replacing it.
+        """
+        requested = self._disk_load_requests.pop(key, None)
+        if self.has_in_memory(key):
+            # A fresh download landed while the old file was being read, and
+            # its write to this same path may already be done. Leave it.
+            return
+        logger.debug(f"Removing undecodable cache file for {key}: {path.name}")
+        try:
+            path.unlink()
+        except OSError as e:
+            logger.debug(f"Failed to remove undecodable cache file {path.name}: {e}")
+        if requested:
+            url, priority, fallback_url, animated = requested
+            self.request(key, url, priority, fallback_url=fallback_url, animated=animated)
 
     def _schedule_retry(self, key: str, url: str, delay_ms: int) -> None:
         """Schedule a retry for a failed download."""
         from PySide6.QtCore import QTimer
 
+        # The key stays pending while the retry waits. Otherwise the next
+        # repaint requests it at once, skipping the delay and racing the retry
+        # with a second download of the same image.
+        self.mark_pending(key)
         QTimer.singleShot(delay_ms, lambda: self._retry_download(key, url))
 
     def _retry_download(self, key: str, url: str) -> None:
         """Retry a download if still under retry limits."""
-        attempt_key = (key, url)
-        attempts = self._download_attempts.get(attempt_key, 0)
-        if attempts >= MAX_EMOTE_DOWNLOAD_RETRIES:
-            return
         self.mark_pending(key)
         self._queue_download(key, url, priority=DOWNLOAD_PRIORITY_HIGH)
         if self._download_queue:
@@ -905,6 +1019,7 @@ class EmoteCache(QObject):
 
     def stop(self) -> None:
         """Stop background workers."""
+        self._stopped = True
         if self._loader:
             self._loader.stop()
             self._loader.wait(3000)
@@ -936,7 +1051,7 @@ class EmoteCache(QObject):
         if _is_nonempty_file(raw_path):
             return True
         filename = _cache_key_to_filename(key)
-        return (self._cache_dir / filename).exists()
+        return _is_nonempty_file(self._cache_dir / filename)
 
     def pending_count(self) -> int:
         """Return number of emotes currently pending download/decoding."""
@@ -999,6 +1114,9 @@ class EmoteCache(QObject):
             if result:
                 frames, delays = result
                 self._on_frames_ready(key, frames, delays)
+            else:
+                # A single-frame image. Remember it, or the next paint asks again.
+                self._static_keys.add(key)
 
             # Check time budget
             elapsed_ms = (time.monotonic() - start_time) * 1000
@@ -1091,9 +1209,10 @@ class EmoteCache(QObject):
 
     def _request_disk_load(self, key: str, path: Path) -> None:
         """Queue a disk decode without blocking the GUI thread."""
-        if key in self._pending_decode:
+        if key in self._pending_decode or self._stopped:
             return
         self._pending_decode.add(key)
+        self._pending_decode_paths[key] = path
         if not self._disk_loader:
             self._disk_loader = EmoteDiskLoaderWorker(parent=self)
             self._disk_loader.bytes_ready.connect(self._on_disk_bytes_ready)
@@ -1104,15 +1223,19 @@ class EmoteCache(QObject):
     def _on_disk_bytes_ready(self, key: str, data: bytes) -> None:
         """Handle raw bytes from disk - queue for batched decoding."""
         self._pending_decode.discard(key)
-        if not data:
+        path = self._pending_decode_paths.pop(key, None)
+        if not data or path is None:
+            self._disk_load_requests.pop(key, None)
             return
         # Queue for batched processing to avoid blocking UI
-        self._decode_queue.append((key, data))
+        self._decode_queue.append((key, data, path))
         if not self._decode_timer.isActive():
             self._decode_timer.start()
 
     def _on_disk_emote_failed(self, key: str, reason: str) -> None:
         self._pending_decode.discard(key)
+        self._pending_decode_paths.pop(key, None)
+        self._disk_load_requests.pop(key, None)
         logger.debug(f"Disk decode failed for {key}: {reason}")
 
     def _put_disk(self, key: str, pixmap: QPixmap) -> None:
@@ -1164,6 +1287,7 @@ class EmoteCache(QObject):
             for f in self._cache_dir.iterdir():
                 f.unlink()
             self._no_animation.clear()
+            self._static_keys.clear()
             self._download_attempts.clear()
             self._download_blocked_until.clear()
             self._disk_worker._total_size_bytes = 0
@@ -1220,24 +1344,31 @@ class EmoteLoaderWorker(QThread):
         async with aiohttp.ClientSession(connector=connector) as session:
             tasks: set[asyncio.Task[None]] = set()
 
-            while not self._should_stop or tasks:
+            while not self._should_stop:
                 # Drain available items from queue (non-blocking)
-                if not self._should_stop:
-                    while True:
-                        try:
-                            _pri, _seq, key, url = self._queue.get_nowait()
-                        except queue.Empty:
-                            break
-                        task = asyncio.create_task(
-                            self._download_one(session, sem, timeout, key, url)
-                        )
-                        tasks.add(task)
-                        task.add_done_callback(tasks.discard)
+                while True:
+                    try:
+                        _pri, _seq, key, url = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    task = asyncio.create_task(self._download_one(session, sem, timeout, key, url))
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
 
                 if tasks:
                     await asyncio.wait(tasks, timeout=0.15, return_when=asyncio.FIRST_COMPLETED)
-                elif not self._should_stop:
+                else:
                     await asyncio.sleep(0.1)
+
+            # Stopping. Abandon whatever is in flight or waiting on the
+            # semaphore: left to finish, stalled downloads keep this thread
+            # alive for their full timeout each, long after stop() has given up
+            # waiting, and the QThread is then destroyed while still running.
+            pending = list(tasks)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     async def _download_one(self, session: Any, sem: Any, timeout: Any, key: str, url: str) -> None:
         """Download a single emote image."""

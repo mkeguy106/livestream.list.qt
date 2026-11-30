@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...chat.spellcheck import SpellChecker
+from ...core.text_offsets import to_utf16_offset, utf16_len
 from ..theme import get_theme
 
 logger = logging.getLogger(__name__)
@@ -37,11 +38,16 @@ class SpellCompleter(QWidget):
         self._input = input_widget
         self._checker = spell_checker
         self._active = False
+        # The word the popup is about, as Python (code point) indices into the
+        # input text. Qt's selection offsets are UTF-16; see text_offsets.
         self._word_start: int = -1
         self._word_end: int = -1
         self._original_word: str = ""
 
         self._setup_ui()
+        # Any edit moves or changes the word those indices point at, so the
+        # popup must not outlive the text it was opened for.
+        self._input.textChanged.connect(self._dismiss)
 
     def _setup_ui(self) -> None:
         """Set up the completer dropdown as a child widget."""
@@ -164,12 +170,13 @@ class SpellCompleter(QWidget):
             return
 
         # Replace the misspelled word with the correction
-        if self._word_start >= 0 and value:
-            text = self._input.text()
-            new_text = text[: self._word_start] + value + text[self._word_end :]
-            new_cursor = self._word_start + len(value)
-            self._input.setText(new_text)
-            self._input.setCursorPosition(new_cursor)
+        start, end = self._word_start, self._word_end  # the edit below dismisses the popup
+        text = self._input.text()
+        if start >= 0 and value and text[start:end] == self._original_word:
+            # Selecting and inserting keeps the edit on the undo stack;
+            # setText() would clear it. The caret ends up after the new word.
+            self._input.setSelection(to_utf16_offset(text, start), utf16_len(text[start:end]))
+            self._input.insert(value)
 
         self._dismiss()
         self._input.setFocus()

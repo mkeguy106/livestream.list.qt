@@ -1,8 +1,21 @@
 """Core data models for Livestream List."""
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+
+# A YouTube channel id is "UC" followed by 22 base64url characters.
+_YOUTUBE_CHANNEL_ID_RE = re.compile(r"UC[A-Za-z0-9_-]{22}")
+
+
+def is_youtube_channel_id(value: str) -> bool:
+    """Whether a string is a YouTube channel id rather than a handle.
+
+    A "UC" prefix alone is not enough: handles such as @UCLA start with it too,
+    and treating them as ids builds /channel/UCLA URLs that do not exist.
+    """
+    return _YOUTUBE_CHANNEL_ID_RE.fullmatch(value) is not None
 
 
 class StreamPlatform(str, Enum):
@@ -12,6 +25,23 @@ class StreamPlatform(str, Enum):
     YOUTUBE = "youtube"
     KICK = "kick"
     CHATURBATE = "chaturbate"
+
+    @property
+    def label(self) -> str:
+        """The platform's name as it is written for people ("YouTube", not "Youtube").
+
+        Use this wherever a platform is named in the interface. The enum value
+        is an identifier, and ``value.title()`` gets YouTube wrong.
+        """
+        return _PLATFORM_LABELS[self.value]
+
+
+_PLATFORM_LABELS = {
+    "twitch": "Twitch",
+    "youtube": "YouTube",
+    "kick": "Kick",
+    "chaturbate": "Chaturbate",
+}
 
 
 class StreamQuality(str, Enum):
@@ -182,9 +212,10 @@ class Livestream:
         if days < 30:
             return f"{days}d ago"
 
-        months = days // 30
-        if months < 12:
-            return f"{months}mo ago"
+        # Compare days, not months: 360-364 days is 12 thirty-day months but
+        # still zero whole years, which used to read "0y ago".
+        if days < 365:
+            return f"{days // 30}mo ago"
 
         years = days // 365
         return f"{years}y ago"
@@ -200,7 +231,7 @@ class Livestream:
             if self.video_id:
                 return f"https://www.youtube.com/watch?v={self.video_id}"
             channel_id = self.channel.channel_id
-            if channel_id.startswith("UC"):
+            if is_youtube_channel_id(channel_id):
                 return f"https://youtube.com/channel/{channel_id}/live"
             elif channel_id.startswith("@"):
                 return f"https://youtube.com/{channel_id}/live"
@@ -265,7 +296,7 @@ class Livestream:
                 return f"https://www.youtube.com/watch?v={self.video_id}"
             if cid.startswith("@"):
                 return f"https://youtube.com/{cid}/live"
-            if cid.startswith("uc"):
+            if is_youtube_channel_id(self.channel.channel_id):
                 return f"https://youtube.com/channel/{self.channel.channel_id}/live"
             return f"https://youtube.com/@{cid}/live"
         if platform == StreamPlatform.CHATURBATE:

@@ -1,11 +1,41 @@
 """Shared test fixtures for livestream_list tests."""
 
+import gc
+import sys
 from datetime import datetime, timezone
 
 import pytest
 
 from livestream_list.chat.models import ChatBadge, ChatMessage, ChatUser
 from livestream_list.core.models import Channel, Livestream, StreamPlatform
+
+
+@pytest.fixture(autouse=True)
+def _collect_abandoned_widgets():
+    """Destroy the widgets a test left behind, before the next test can paint them.
+
+    A widget a test showed and then dropped is usually still alive: Qt objects
+    with signal connections sit in reference cycles, so only the cyclic
+    garbage collector frees them, at whatever moment it next runs. If that
+    moment falls inside a later test's ``processEvents()``, while Qt is in
+    the middle of painting that same forgotten widget, the widget is deleted
+    under its own paint event and the process segfaults in ``QPainter``. That
+    made the suite crash intermittently, in a different place depending on
+    how much each run had allocated.
+
+    Collecting here, between tests and outside any event processing, frees
+    those widgets at a safe point. Widgets a test or fixture still holds are
+    untouched.
+    """
+    yield
+    if "PySide6.QtCore" not in sys.modules:
+        return
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    gc.collect()
+    if QCoreApplication.instance() is not None:
+        # deleteLater() requests made by the objects just collected
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 @pytest.fixture

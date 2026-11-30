@@ -1,7 +1,6 @@
 """User context menu and info popup for chat."""
 
 import logging
-import webbrowser
 
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QFont
@@ -10,6 +9,8 @@ from PySide6.QtWidgets import QInputDialog, QMenu, QWidget
 from ...chat.models import ChatUser
 from ...core.models import StreamPlatform
 from ...core.settings import BuiltinChatSettings
+from ...core.urls import open_url
+from ..safe_text import plain_tooltip
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,16 @@ CHANNEL_URLS = {
     StreamPlatform.KICK: "https://kick.com/{name}",
     StreamPlatform.CHATURBATE: "https://chaturbate.com/{name}",
 }
+
+
+def _plain_prompt(text: str) -> str:
+    """Return QInputDialog prompt markup that shows ``text`` as written.
+
+    The prompt is an AutoText QLabel inside QInputDialog, with no way to set
+    its text format, and it carries a display name chosen by a stranger. The
+    tooltip helper's escaped ``<qt>`` wrapper works for any AutoText label.
+    """
+    return plain_tooltip(text)
 
 
 class UserContextMenu(QMenu):
@@ -50,7 +61,7 @@ class UserContextMenu(QMenu):
         user_key = f"{user.platform.value}:{user.id}"
 
         # Header: display name + platform
-        header = self.addAction(f"{user.display_name} ({user.platform.value})")
+        header = self.addAction(f"{user.display_name} ({user.platform.label})")
         header.setEnabled(False)
         header_font = header.font()
         header_font.setBold(True)
@@ -129,7 +140,10 @@ class UserContextMenu(QMenu):
         """Set or edit a nickname for the user."""
         current = self.settings.user_nicknames.get(user_key, "")
         text, ok = QInputDialog.getText(
-            self, "Set Nickname", f"Nickname for {self.user.display_name}:", text=current
+            self,
+            "Set Nickname",
+            _plain_prompt(f"Nickname for {self.user.display_name}:"),
+            text=current,
         )
         if ok and text.strip():
             self.settings.user_nicknames[user_key] = text.strip()
@@ -146,7 +160,10 @@ class UserContextMenu(QMenu):
         """Set or edit a note for the user."""
         current = self.settings.user_notes.get(user_key, "")
         text, ok = QInputDialog.getText(
-            self, "User Note", f"Note for {self.user.display_name}:", text=current
+            self,
+            "User Note",
+            _plain_prompt(f"Note for {self.user.display_name}:"),
+            text=current,
         )
         if ok and text.strip():
             self.settings.user_notes[user_key] = text.strip()
@@ -163,8 +180,6 @@ class UserContextMenu(QMenu):
         """Open the user's channel in the browser."""
         url_template = CHANNEL_URLS.get(self.user.platform)
         if url_template:
-            url = url_template.format(name=self.user.name, id=self.user.id)
-            try:
-                webbrowser.open(url)
-            except Exception as e:
-                logger.error(f"Failed to open channel URL: {e}")
+            # open_url launches the browser off the GUI thread; webbrowser.open
+            # blocks for seconds while it waits on the launched process.
+            open_url(url_template.format(name=self.user.name, id=self.user.id))

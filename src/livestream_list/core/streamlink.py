@@ -9,15 +9,165 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import weakref
 from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any
+from typing import IO, Any
 
 from .models import LaunchMethod, Livestream, StreamPlatform, StreamQuality
 from .platform import IS_FLATPAK, IS_WINDOWS, SUBPROCESS_NO_WINDOW, host_command
 from .settings import StreamlinkSettings
+from .urls import open_url
 
 logger = logging.getLogger(__name__)
+
+# Options whose value is a credential: the Twitch browser session token, or
+# whatever header or cookie the user added under "additional arguments".
+_SECRET_VALUE_FLAGS = frozenset({"--twitch-api-header", "--http-header", "--http-cookie"})
+_AUTH_SCHEME_RE = re.compile(r"\b((?:OAuth|Bearer)\s+)\S+", re.IGNORECASE)
+# Signed playlist URLs (what yt-dlp resolves to) carry their tokens in the query.
+_SECRET_QUERY_RE = re.compile(
+    r"([?&][^=&#\s]*(?:token|sig|auth|key|secret|pass|session)[^=&#\s]*=)[^&#\s]+",
+    re.IGNORECASE,
+)
+
+
+def redact_command(cmd: list[str]) -> str:
+    """Join a command for logging, with every secret value replaced by ``***``.
+
+    The Twitch header holds the browser's ``auth-token`` cookie, which is a
+    full twitch.tv session rather than a scoped OAuth grant, and users paste
+    their logs into public bug reports. Every log line that prints a command
+    must go through here.
+    """
+    parts: list[str] = []
+    hide_next = False
+    for raw in cmd:
+        arg = str(raw)
+        if hide_next:
+            parts.append("***")
+            hide_next = False
+            continue
+        flag, has_value, _value = arg.partition("=")
+        if flag in _SECRET_VALUE_FLAGS:
+            if has_value:
+                parts.append(f"{flag}=***")
+            else:
+                parts.append(arg)
+                hide_next = True
+            continue
+        arg = _AUTH_SCHEME_RE.sub(r"\1***", arg)
+        arg = _SECRET_QUERY_RE.sub(r"\1***", arg)
+        parts.append(arg)
+    return " ".join(parts)
+
+
+# How soon a streamlink exit counts as "rejected at the door". When we can
+# read streamlink's output the text decides and the window is only a sanity
+# bound; when the console window owns the output the exit code is all we have,
+# so the window is the original, tighter one.
+_AUTH_FAILURE_WINDOW = 15.0
+_BLIND_AUTH_FAILURE_WINDOW = 3.0
+# Twitch answers a bad token with {"error": "Unauthorized", "message": 'The
+# "Authorization" token is invalid.'}, which streamlink prints as
+# 'error: Unauthorized: The "Authorization" token is invalid.'
+_AUTH_FAILURE_RE = re.compile(r"unauthorized|authorization\W+token", re.IGNORECASE)
+# Only the start of a stream's output is kept; errors that end a launch are there.
+_KEPT_OUTPUT_BYTES = 64 * 1024
+
+# Programs known to exist on the host, by name, with when they were found
+# (monotonic seconds). Inside Flatpak every lookup is a flatpak-spawn round
+# trip, and preflight() is called on the GUI thread, so a hit is reused for a
+# while. Misses are never cached: someone who just installed mpv must not be
+# told it is still missing.
+_host_programs_found: dict[str, float] = {}
+_HOST_FOUND_TTL = 300.0
+_HOST_LOOKUP_TIMEOUT = 3.0
+_HOST_LOOKUP_SCRIPT = (
+    'for p in "$@"; do '
+    'if command -v "$p" >/dev/null 2>&1; then echo found; else echo missing; fi; '
+    "done"
+)
+
+
+def _lookup_names(program: str) -> list[str]:
+    """Names to try for a configured program.
+
+    Older streamlink accepted arguments inside ``--player`` ("mpv --fs"), so a
+    value with spaces that is not itself a program is retried as its first word.
+    """
+    names = [program]
+    if any(ch.isspace() for ch in program):
+        try:
+            first = shlex.split(program)[0]
+        except (ValueError, IndexError):
+            first = ""
+        if first and first != program:
+            names.append(first)
+    return names
+
+
+def _missing_programs(programs: list[str]) -> list[str]:
+    """Return the entries of ``programs`` that cannot be found where they will run.
+
+    Natively that is this process's PATH. Inside Flatpak streams are started on
+    the host through ``flatpak-spawn --host``, so the host's PATH is what
+    counts, and the sandbox's own PATH says nothing. If the host cannot be
+    asked (no answer within a few seconds), nothing is reported missing: the
+    launch goes ahead and fails with its own error if it must.
+    """
+    if not IS_FLATPAK:
+        return [
+            program
+            for program in programs
+            if not any(shutil.which(name) for name in _lookup_names(program))
+        ]
+
+    now = time.monotonic()
+    unknown = [
+        name
+        for program in programs
+        for name in _lookup_names(program)
+        if now - _host_programs_found.get(name, -_HOST_FOUND_TTL) >= _HOST_FOUND_TTL
+    ]
+    if unknown:
+        try:
+            result = subprocess.run(
+                ["flatpak-spawn", "--host", "sh", "-c", _HOST_LOOKUP_SCRIPT, "sh", *unknown],
+                capture_output=True,
+                text=True,
+                timeout=_HOST_LOOKUP_TIMEOUT,
+            )
+            answers = result.stdout.split()
+        except Exception as e:
+            logger.debug("Could not look for %s on the host: %s", unknown, e)
+            return []
+        if len(answers) != len(unknown) or set(answers) - {"found", "missing"}:
+            logger.debug("Unexpected answer looking for %s on the host", unknown)
+            return []
+        for name, answer in zip(unknown, answers, strict=True):
+            if answer == "found":
+                _host_programs_found[name] = now
+            else:
+                _host_programs_found.pop(name, None)
+
+    return [
+        program
+        for program in programs
+        if not any(name in _host_programs_found for name in _lookup_names(program))
+    ]
+
+
+def _where_looked(program: str) -> str:
+    """Describe where a program was looked for, for an error message."""
+    if os.path.dirname(program):
+        place = "at that location"
+    else:
+        place = "on the PATH"
+    if IS_FLATPAK:
+        place += " of the host system (this app runs in Flatpak and starts players outside it)"
+    return place
 
 
 def _validate_additional_args(args_str: str) -> list[str]:
@@ -62,8 +212,19 @@ class StreamlinkLauncher:
     ) -> None:
         self.settings = settings
         self._twitch_auth_token = twitch_auth_token
+        # Why the most recent launch() returned None, in words a user can act
+        # on. Empty when the last launch started a process.
+        self.last_error: str = ""
         # Track active streams: {channel_key: (process, livestream)}
         self._active_streams: dict[str, tuple[subprocess.Popen[Any], Livestream]] = {}
+        # Channels with a launch() in flight. Checking for a running stream,
+        # resolving the URL (seconds, for yt-dlp) and registering the new
+        # process cannot happen under the lock, so this is what stops a second
+        # click from starting a second player that nothing tracks.
+        self._launching: set[str] = set()
+        # Processes this launcher terminated itself, so their exit is not
+        # mistaken for streamlink giving up.
+        self._stopped_by_us: weakref.WeakSet[subprocess.Popen[Any]] = weakref.WeakSet()
         # Callbacks for when a stream stops
         self._on_stream_stopped: list[Callable[[str], None]] = []
         # Callbacks for when a turbo-authenticated launch fails
@@ -132,6 +293,7 @@ class StreamlinkLauncher:
                 return False
             process, _ = self._active_streams[channel_key]
             try:
+                self._stopped_by_us.add(process)
                 process.terminate()
                 # Give it a moment to terminate gracefully
                 try:
@@ -160,19 +322,37 @@ class StreamlinkLauncher:
 
     def is_available(self) -> bool:
         """Check if streamlink is installed and accessible."""
-        if IS_FLATPAK:
-            # Check on host system via flatpak-spawn
-            try:
-                result = subprocess.run(
-                    ["flatpak-spawn", "--host", "which", self.settings.path],
-                    capture_output=True,
-                    timeout=5,
-                )
-                return result.returncode == 0
-            except Exception:
-                return False
-        path = shutil.which(self.settings.path)
-        return path is not None
+        return not _missing_programs([self.settings.path or "streamlink"])
+
+    def preflight(self, livestream: Livestream) -> str | None:
+        """Say why ``livestream`` cannot be launched, or return None if it can.
+
+        Checks that the programs this launch needs exist where they will run:
+        streamlink and the configured player for the streamlink method, the
+        player alone for the yt-dlp method (which runs the player directly).
+        Inside Flatpak both run on the host, so that is where it looks.
+
+        Safe on the GUI thread: natively it only searches PATH; inside Flatpak
+        it makes at most one short host call, and remembers what it found.
+        """
+        method = self._get_launch_method(livestream.channel.platform)
+        if method == LaunchMethod.YT_DLP:
+            needed = [("The video player", self.settings.player or "mpv")]
+        else:
+            needed = [("Streamlink", self.settings.path or "streamlink")]
+            # With no player set, streamlink picks its own (its config, or VLC).
+            if self.settings.player:
+                needed.append(("The video player", self.settings.player))
+
+        missing = set(_missing_programs([program for _label, program in needed]))
+        if not missing:
+            return None
+        problems = [
+            f'{label} was not found: looked for "{program}" {_where_looked(program)}.'
+            for label, program in needed
+            if program in missing
+        ]
+        return " ".join(problems) + " Install it, or set where it is in Preferences > Playback."
 
     def get_version(self) -> str | None:
         """Get the installed streamlink version."""
@@ -194,13 +374,25 @@ class StreamlinkLauncher:
         except (subprocess.TimeoutExpired, FileNotFoundError):
             return None
 
+    def _twitch_auth_header(self, livestream: Livestream) -> str | None:
+        """The Twitch API header to send for this stream, or None when there is none."""
+        if (
+            self.settings.twitch_turbo
+            and livestream.channel.platform == StreamPlatform.TWITCH
+            and self._twitch_auth_token
+        ):
+            token = self._twitch_auth_token()
+            if token:
+                return f"Authorization=OAuth {token}"
+        return None
+
     def build_command(
         self,
         livestream: Livestream,
         quality: StreamQuality | None = None,
     ) -> list[str]:
         """Build the streamlink command for a stream."""
-        cmd = [self.settings.path]
+        cmd = [self.settings.path or "streamlink"]
 
         # Player
         if self.settings.player:
@@ -214,15 +406,14 @@ class StreamlinkLauncher:
         if self.settings.additional_args:
             cmd.extend(_validate_additional_args(self.settings.additional_args))
 
-        # Twitch Turbo: pass browser auth-token for ad-free viewing
-        if (
-            self.settings.twitch_turbo
-            and livestream.channel.platform == StreamPlatform.TWITCH
-            and self._twitch_auth_token
-        ):
-            token = self._twitch_auth_token()
-            if token:
-                cmd.extend(["--twitch-api-header", f"Authorization=OAuth {token}"])
+        # Twitch Turbo: pass browser auth-token for ad-free viewing.
+        # The token stays on the command line on purpose. The only other way
+        # in is a file passed with --config, and naming any --config makes
+        # streamlink skip the user's own config file; in Flatpak the file
+        # would also have to sit at a path both the sandbox and the host see.
+        header = self._twitch_auth_header(livestream)
+        if header:
+            cmd.extend(["--twitch-api-header", header])
 
         # Record to disk
         if self.settings.record_streams and self.settings.record_directory:
@@ -298,54 +489,87 @@ class StreamlinkLauncher:
 
         return cmd
 
-    def _monitor_turbo_launch(self, process: subprocess.Popen[Any], livestream: Livestream) -> None:
-        """Monitor a turbo-enabled launch for early failure (runs in daemon thread)."""
+    @staticmethod
+    def _drain(stream: IO[bytes]) -> str:
+        """Read a process's output until it closes; return the start of it as text.
+
+        The pipe has to be emptied for as long as the process lives or it
+        would block on a full pipe, but a long stream must not pile up in memory.
+        """
+        kept = bytearray()
         try:
-            process.wait(timeout=3)
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                if len(kept) < _KEPT_OUTPUT_BYTES:
+                    kept.extend(chunk[: _KEPT_OUTPUT_BYTES - len(kept)])
+        except (ValueError, OSError):
+            pass  # Pipe closed under us
+        return kept.decode("utf-8", errors="replace")
+
+    def _watch_streamlink(
+        self,
+        process: subprocess.Popen[Any],
+        livestream: Livestream,
+        token_sent: bool,
+        can_read_output: bool,
+    ) -> None:
+        """Work out why a streamlink launch ended (runs in a daemon thread).
+
+        Reports two things the user can fix: arguments this streamlink does
+        not know, and a Twitch token that Twitch rejected. Anything else that
+        ends a stream (channel offline, player closed, us stopping it) is not
+        an authentication failure and must not be reported as one.
+        """
+        started = time.monotonic()
+        output = ""
+        try:
+            if can_read_output and process.stdout is not None:
+                output = self._drain(process.stdout)
+                process.wait(timeout=5)
+            else:
+                # The console window is reading the output; all we can see is
+                # how quickly the process went away.
+                process.wait(timeout=_BLIND_AUTH_FAILURE_WINDOW)
         except subprocess.TimeoutExpired:
-            return  # Still running after 3s — stream is working
-        # Process exited almost immediately — likely auth rejection
-        logger.warning("Turbo-authenticated streamlink exited within 3s, likely auth failure")
+            return  # Still running: the stream is working
+        elapsed = time.monotonic() - started
+
+        with self._lock:
+            stopped_by_us = process in self._stopped_by_us
+        if stopped_by_us or process.returncode == 0:
+            return
+
+        if process.returncode == 2 and "error: unrecognized arguments:" in output:
+            # Extract the unrecognized argument(s) from the error line
+            bad_args = ""
+            for err_line in output.splitlines():
+                if "error: unrecognized arguments:" in err_line:
+                    bad_args = err_line.split("error: unrecognized arguments:")[-1].strip()
+                    break
+            logger.warning(f"Streamlink unrecognized arguments: {bad_args}")
+            for args_callback in self._on_unrecognized_args:
+                try:
+                    args_callback(bad_args)
+                except Exception as e:
+                    logger.error(f"Unrecognized args callback error: {e}")
+            return
+
+        if not token_sent:
+            return  # Nothing was authenticated, so nothing was rejected
+        if can_read_output:
+            rejected = elapsed <= _AUTH_FAILURE_WINDOW and bool(_AUTH_FAILURE_RE.search(output))
+        else:
+            rejected = True
+        if not rejected:
+            return
+        logger.warning("Streamlink exited early with the Twitch token rejected")
         for callback in self._on_turbo_auth_failed:
             try:
                 callback(livestream)
             except Exception as e:
                 logger.error(f"Turbo auth failed callback error: {e}")
-
-    def _monitor_unrecognized_args(self, process: subprocess.Popen[Any]) -> None:
-        """Monitor a streamlink launch for unrecognized arguments (runs in daemon thread).
-
-        Only used when show_console is False (no console window to display the error).
-        """
-        try:
-            stderr_output = ""
-            assert process.stderr is not None
-            for raw_line in process.stderr:
-                text_line = (
-                    raw_line.decode("utf-8", errors="replace")
-                    if isinstance(raw_line, bytes)
-                    else raw_line
-                )
-                stderr_output += text_line
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            return  # Still running — no error
-        except (ValueError, OSError):
-            return  # Pipe closed
-
-        if process.returncode == 2 and "error: unrecognized arguments:" in stderr_output:
-            # Extract the unrecognized argument(s) from the error line
-            bad_args = ""
-            for err_line in stderr_output.splitlines():
-                if "error: unrecognized arguments:" in err_line:
-                    bad_args = err_line.split("error: unrecognized arguments:")[-1].strip()
-                    break
-            logger.warning(f"Streamlink unrecognized arguments: {bad_args}")
-            for callback in self._on_unrecognized_args:
-                try:
-                    callback(bad_args)
-                except Exception as e:
-                    logger.error(f"Unrecognized args callback error: {e}")
 
     def _get_launch_method(self, platform: StreamPlatform) -> LaunchMethod:
         """Get the configured launch method for a platform."""
@@ -360,17 +584,54 @@ class StreamlinkLauncher:
         # Default to streamlink for unknown platforms
         return LaunchMethod.STREAMLINK
 
+    def _fail(self, reason: str) -> None:
+        """Record why a launch did not happen."""
+        self.last_error = reason
+        logger.error("Stream not launched: %s", reason)
+
     def launch(
         self,
         livestream: Livestream,
         quality: StreamQuality | None = None,
     ) -> subprocess.Popen[Any] | None:
-        """Launch a stream using the configured method for the platform."""
+        """Launch a stream using the configured method for the platform.
+
+        Returns the process, or None if nothing was started. On None,
+        ``last_error`` says why, except when the call was dropped because a
+        launch of the same stream was already under way; that is not an error
+        and leaves ``last_error`` to the launch in progress.
+        """
         if not self.settings.enabled:
-            logger.warning("Streamlink is disabled")
+            self._fail(
+                'Stream playback is disabled ("streamlink.enabled" is off in settings.json).'
+            )
             return None
 
         channel_key = livestream.stream_key
+        with self._lock:
+            if channel_key in self._launching:
+                logger.info("Already launching %s, ignoring the repeat request", channel_key)
+                return None
+            self._launching.add(channel_key)
+        try:
+            return self._launch(livestream, quality, channel_key)
+        finally:
+            with self._lock:
+                self._launching.discard(channel_key)
+
+    def _launch(
+        self,
+        livestream: Livestream,
+        quality: StreamQuality | None,
+        channel_key: str,
+    ) -> subprocess.Popen[Any] | None:
+        """Start the player for one stream. The caller holds the launching marker."""
+        # Before touching a stream that is already playing: if the new one
+        # cannot start, the old one should keep running.
+        problem = self.preflight(livestream)
+        if problem:
+            self._fail(problem)
+            return None
 
         # Stop existing stream for this channel if any (is_playing/stop_stream use lock)
         if self.is_playing(channel_key):
@@ -379,24 +640,27 @@ class StreamlinkLauncher:
         # Get the launch method for this platform
         launch_method = self._get_launch_method(livestream.channel.platform)
 
+        token_sent = False
         if launch_method == LaunchMethod.YT_DLP:
             cmd = host_command(self._build_ytdlp_command(livestream))
-            logger.info(f"Launching via yt-dlp: {' '.join(cmd)}")
+            logger.info(f"Launching via yt-dlp: {redact_command(cmd)}")
         else:
             # LaunchMethod.STREAMLINK
-            if not self.is_available():
-                logger.error("Streamlink is not available")
-                return None
+            token_sent = self._twitch_auth_header(livestream) is not None
             cmd = host_command(self.build_command(livestream, quality))
-            logger.info(f"Launching via streamlink: {' '.join(cmd)}")
+            logger.info(f"Launching via streamlink: {redact_command(cmd)}")
 
         try:
+            # Streamlink writes its messages, errors included, to stdout. When
+            # no console window will read them we do, to tell failures apart.
+            watch_output = False
             if self.settings.show_console:
                 stdout_target = subprocess.PIPE
                 stderr_target = subprocess.STDOUT
             elif launch_method == LaunchMethod.STREAMLINK:
-                stdout_target = subprocess.DEVNULL
-                stderr_target = subprocess.PIPE
+                stdout_target = subprocess.PIPE
+                stderr_target = subprocess.STDOUT
+                watch_output = True
             else:
                 stdout_target = subprocess.DEVNULL
                 stderr_target = subprocess.DEVNULL
@@ -413,38 +677,28 @@ class StreamlinkLauncher:
                 stderr=stderr_target,
                 **popen_kwargs,
             )
-            # Track this stream
-            with self._lock:
-                self._active_streams[channel_key] = (process, livestream)
-
-            # Monitor turbo-enabled Twitch launches for early auth failure
-            if (
-                self.settings.twitch_turbo
-                and livestream.channel.platform == StreamPlatform.TWITCH
-                and launch_method == LaunchMethod.STREAMLINK
-            ):
-                threading.Thread(
-                    target=self._monitor_turbo_launch,
-                    args=(process, livestream),
-                    daemon=True,
-                ).start()
-
-            # Monitor for unrecognized arguments when console is off
-            if (
-                not self.settings.show_console
-                and launch_method == LaunchMethod.STREAMLINK
-                and process.stderr
-            ):
-                threading.Thread(
-                    target=self._monitor_unrecognized_args,
-                    args=(process,),
-                    daemon=True,
-                ).start()
-
-            return process
         except Exception as e:
-            logger.error(f"Failed to launch stream: {e}")
+            program = cmd[2] if cmd[:2] == ["flatpak-spawn", "--host"] and len(cmd) > 2 else cmd[0]
+            self._fail(f'Could not start "{program}": {e}')
             return None
+
+        # Track this stream
+        with self._lock:
+            self._active_streams[channel_key] = (process, livestream)
+        self.last_error = ""
+
+        # Watch streamlink launches for the failures we can explain. With the
+        # console window on there is only something to watch for if a Twitch
+        # token went along.
+        if launch_method == LaunchMethod.STREAMLINK and (watch_output or token_sent):
+            threading.Thread(
+                target=self._watch_streamlink,
+                args=(process, livestream, token_sent, watch_output),
+                daemon=True,
+                name="streamlink-watch",
+            ).start()
+
+        return process
 
     async def launch_async(
         self,
@@ -461,7 +715,7 @@ class StreamlinkLauncher:
             return None
 
         cmd = host_command(self.build_command(livestream, quality))
-        logger.info(f"Launching: {' '.join(cmd)}")
+        logger.info(f"Launching: {redact_command(cmd)}")
 
         try:
             async_kwargs: dict[str, Any] = {}
@@ -480,28 +734,13 @@ class StreamlinkLauncher:
 
 
 def open_in_browser(livestream: Livestream) -> bool:
-    """Open the stream URL in the default browser."""
-    import webbrowser
-
-    try:
-        webbrowser.open(livestream.stream_url)
-        return True
-    except Exception as e:
-        logger.error(f"Failed to open browser: {e}")
-        return False
+    """Open the stream URL in the default browser (never blocks the caller)."""
+    return open_url(livestream.stream_url)
 
 
 def open_chat_in_browser(livestream: Livestream) -> bool:
-    """Open the chat URL in the default browser."""
-    import webbrowser
-
+    """Open the chat URL in the default browser (never blocks the caller)."""
     chat_url = livestream.chat_url
     if not chat_url:
         return False
-
-    try:
-        webbrowser.open(chat_url)
-        return True
-    except Exception as e:
-        logger.error(f"Failed to open browser: {e}")
-        return False
+    return open_url(chat_url)

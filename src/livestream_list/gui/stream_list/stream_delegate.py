@@ -1,15 +1,16 @@
 """Custom delegate for painting stream rows in a virtualized QListView."""
 
 import logging
+import os
 import time
 from typing import Any
 
 from PySide6.QtCore import (
     QAbstractItemModel,
     QEvent,
-    QLineF,
     QModelIndex,
     QPersistentModelIndex,
+    QPointF,
     QRect,
     QSize,
     Qt,
@@ -35,7 +36,8 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.models import Livestream, StreamPlatform, UIStyle
-from ..theme import get_theme
+from ..safe_text import plain_tooltip
+from ..theme import contrasting_text_color, get_theme
 from .stream_model import PlayingRole, SelectionRole, StreamRole
 
 _delegate_logger = logging.getLogger(__name__)
@@ -87,6 +89,21 @@ PLATFORM_LABEL_WIDTH = 20
 BUTTON_PADDING = 6
 
 
+def leading_items_to_drop(widths: list[int], spacing: int, available: int) -> int:
+    """How many items to leave out, from the front, so the rest fit.
+
+    ``widths`` are laid out left to right with ``spacing`` between them in a
+    strip ``available`` pixels wide. Items are dropped from the front because
+    the row lists them least important first (duration, then the playing
+    marker).
+    """
+    for dropped in range(len(widths)):
+        kept = widths[dropped:]
+        if sum(kept) + spacing * (len(kept) - 1) <= available:
+            return dropped
+    return len(widths)
+
+
 class StreamRowDelegate(QStyledItemDelegate):
     """Delegate for rendering stream rows in a virtualized QListView.
 
@@ -97,7 +114,7 @@ class StreamRowDelegate(QStyledItemDelegate):
 
     # Signals for button clicks (emitted from editorEvent)
     play_clicked = Signal(object)  # Livestream
-    stop_clicked = Signal(str)  # channel_key
+    stop_clicked = Signal(str)  # stream_key
     favorite_clicked = Signal(str)  # channel_key
     auto_launch_clicked = Signal(str)  # channel_key
     chat_clicked = Signal(str, str, str)  # channel_id, platform, video_id
@@ -107,11 +124,14 @@ class StreamRowDelegate(QStyledItemDelegate):
     def __init__(self, settings: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._settings = settings
-        # Size cache: (unique_key, width, settings_hash) -> QSize
+        # Size cache: (stream_key, width, settings_hash, has_title_row) -> QSize
         self._size_cache: dict[tuple[object, ...], QSize] = {}
         self._size_cache_max = 500
         # Button rects: row -> {"play": QRect, "favorite": QRect, ...}
         self._button_rects: dict[int, dict[str, QRect]] = {}
+        # Parts of a row that explain themselves in a tooltip but are not
+        # buttons: row -> {"platform": QRect, "live": QRect}
+        self._hint_rects: dict[int, dict[str, QRect]] = {}
         # Font metrics cache: font_size -> (QFontMetrics, title_QFontMetrics)
         self._fm_cache: dict[int, tuple[QFontMetrics, QFontMetrics]] = {}
         # Debug counters
@@ -132,6 +152,8 @@ class StreamRowDelegate(QStyledItemDelegate):
         self._selection_bg = QColor(theme.selection_bg)
         self._selection_text = QColor(theme.selection_text)
         self._accent = QColor(theme.accent)
+        # What stays readable when drawn on the accent (see CLAUDE.md)
+        self._on_accent = QColor(contrasting_text_color(theme.accent))
         # Button colors
         self._input_bg = QColor(theme.input_bg)
         self._border = QColor(theme.border)
@@ -265,6 +287,7 @@ class StreamRowDelegate(QStyledItemDelegate):
 
         # Store button rects for this row
         button_rects: dict[str, QRect] = {}
+        hint_rects: dict[str, QRect] = {}
 
         # === SELECTION CHECKBOX ===
         # Scale layout constants with font
@@ -277,16 +300,12 @@ class StreamRowDelegate(QStyledItemDelegate):
             cb_y = y + (row_height - checkbox_width) // 2
             checkbox_rect = QRect(x, cb_y, checkbox_width, checkbox_width)
             button_rects["checkbox"] = checkbox_rect
-            # Draw checkbox
-            painter.setPen(self._text_muted)
-            painter.drawRect(checkbox_rect.adjusted(2, 2, -2, -2))
-            if is_selected_checkbox:
-                pen = QPen(self._status_error, 2.0)
-                painter.setPen(pen)
-                inner = checkbox_rect.adjusted(4, 4, -4, -4)
-                painter.drawLine(QLineF(inner.topLeft(), inner.bottomRight()))
-                painter.drawLine(QLineF(inner.topRight(), inner.bottomLeft()))
+            self._draw_checkbox(painter, checkbox_rect, is_selected_checkbox, is_selected)
             x += checkbox_width + spacing
+        # Where the row's own content starts. In selection mode that is to the
+        # right of the checkbox for both lines: the checkbox is centred on the
+        # whole row, and the title line used to be drawn straight through it.
+        content_x = x
 
         # === LIVE INDICATOR (draw circle, not emoji - avoids font fallback overhead) ===
         align_lv = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -306,6 +325,7 @@ class StreamRowDelegate(QStyledItemDelegate):
             indicator_size,
         )
         painter.setBrush(Qt.BrushStyle.NoBrush)
+        hint_rects["live"] = QRect(x, y, live_ind_width, line_height)
         x += live_ind_width
 
         # === PLATFORM ICON ===
@@ -322,6 +342,7 @@ class StreamRowDelegate(QStyledItemDelegate):
             painter.setPen(color)
             painter.drawText(x, y, platform_width, line_height, align_lv, platform_text)
             painter.setFont(font)
+            hint_rects["platform"] = QRect(x, y, platform_width, line_height)
             x += platform_width + spacing
 
         # === Calculate button widths (right side) ===
@@ -388,49 +409,53 @@ class StreamRowDelegate(QStyledItemDelegate):
         x += name_width + 10 + spacing
         painter.setFont(font)
 
-        # === DURATION / LAST SEEN ===
+        # === VIEWERS (right-aligned before buttons) ===
+        # Duration, the playing marker and the viewer count share the strip
+        # between the name and the buttons. None of them is elided, so each
+        # one is drawn only if it fits: in a narrow window they used to be
+        # painted over each other and underneath the buttons.
+        btn_area_start = rect.right() - buttons_width
+        viewers_gap = spacing * 2  # Gap between viewers and buttons
+        text_limit = btn_area_start - spacing
+        if self._settings.channel_info.show_viewers and livestream.live:
+            viewers_text = livestream.viewers_str
+            viewers_width = fm.horizontalAdvance(viewers_text)
+            # Draw viewers right-aligned, ending before button area
+            viewers_x = btn_area_start - viewers_gap - viewers_width
+            if viewers_x >= x:
+                painter.setPen(self._selection_text if is_selected else self._text_muted)
+                painter.drawText(viewers_x, y, viewers_width, line_height, align_lv, viewers_text)
+                text_limit = viewers_x - spacing
+
+        # === DURATION / LAST SEEN, then PLAYING INDICATOR ===
+        playing_font = QFont(font)
+        playing_font.setBold(True)
+        row_items: list[tuple[str, int, bool]] = []  # text, width, is the playing marker
         if self._settings.channel_info.show_live_duration:
             duration_text = ""
             if livestream.live and livestream.start_time:
                 duration_text = livestream.live_duration_str
             elif not livestream.live and livestream.last_live_time:
                 duration_text = livestream.last_seen_str
-
             if duration_text:
-                painter.setPen(self._selection_text if is_selected else self._text_muted)
-                duration_width = fm.horizontalAdvance(duration_text) + 10
-                painter.drawText(x, y, duration_width, line_height, align_lv, duration_text)
-                x += duration_width + spacing
-
-        # === PLAYING INDICATOR ===
+                row_items.append((duration_text, fm.horizontalAdvance(duration_text) + 10, False))
         if is_playing:
-            painter.setPen(self._status_live)
-            playing_font = QFont(font)
-            playing_font.setBold(True)
-            painter.setFont(playing_font)
             playing_text = "\u25b6 Playing"
-            playing_width = QFontMetrics(playing_font).horizontalAdvance(playing_text)
-            painter.drawText(
-                x,
-                y,
-                playing_width + 10,
-                line_height,
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                playing_text,
-            )
-            x += playing_width + 10 + spacing
-            painter.setFont(font)
+            playing_width = QFontMetrics(playing_font).horizontalAdvance(playing_text) + 10
+            row_items.append((playing_text, playing_width, True))
 
-        # === VIEWERS (right-aligned before buttons) ===
-        btn_area_start = rect.right() - buttons_width
-        viewers_gap = spacing * 2  # Gap between viewers and buttons
-        if self._settings.channel_info.show_viewers and livestream.live:
-            painter.setPen(self._selection_text if is_selected else self._text_muted)
-            viewers_text = livestream.viewers_str
-            viewers_width = fm.horizontalAdvance(viewers_text)
-            # Draw viewers right-aligned, ending before button area
-            viewers_x = btn_area_start - viewers_gap - viewers_width
-            painter.drawText(viewers_x, y, viewers_width, line_height, align_lv, viewers_text)
+        dropped = leading_items_to_drop(
+            [width for _, width, _ in row_items], spacing, text_limit - x
+        )
+        for item_text, item_width, is_playing_marker in row_items[dropped:]:
+            if is_playing_marker:
+                painter.setPen(self._status_live)
+                painter.setFont(playing_font)
+            else:
+                painter.setPen(self._selection_text if is_selected else self._text_muted)
+            painter.drawText(x, y, item_width, line_height, align_lv, item_text)
+            painter.setFont(font)
+            x += item_width + spacing
 
         # === BUTTONS (right side) ===
         btn_x = btn_area_start
@@ -479,9 +504,12 @@ class StreamRowDelegate(QStyledItemDelegate):
             if is_playing:
                 # Stop square
                 self._draw_button(painter, btn_rect, "\u25a0", is_selected, self._status_error)
-            else:
+            elif livestream.live:
                 # Play triangle
                 self._draw_button(painter, btn_rect, "\u25b6", is_selected)
+            else:
+                # Shown as offline: playing it asks first, so the button is muted
+                self._draw_button(painter, btn_rect, "\u25b6", is_selected, self._text_muted)
 
         # === TITLE ROW (DEFAULT style only) ===
         if style["show_title"] and livestream.live:
@@ -500,16 +528,51 @@ class StreamRowDelegate(QStyledItemDelegate):
                 painter.setPen(self._selection_text if is_selected else self._text_muted)
 
                 # Elide title if too long (reuse cached title metrics)
-                title_width = rect.right() - rect.x() - margin_h
+                title_width = rect.right() - content_x - margin_h
                 elided = title_fm.elidedText(title_text, Qt.TextElideMode.ElideRight, title_width)
                 painter.drawText(
-                    rect.x(), title_y, title_width, title_fm.height(), align_lv, elided
+                    content_x, title_y, title_width, title_fm.height(), align_lv, elided
                 )
 
         # Store button rects for click handling
         self._button_rects[row] = button_rects
+        self._hint_rects[row] = hint_rects
 
         painter.restore()
+
+    def _draw_checkbox(
+        self, painter: QPainter, rect: QRect, checked: bool, on_highlight: bool
+    ) -> None:
+        """Draw a selection-mode checkbox: an empty box, or an accent box with a tick.
+
+        ``on_highlight`` is set for the row the list highlights. Its
+        background is the selection color, which most themes make the same as
+        the accent, so the outline switches to the highlight's text color to
+        keep the box visible there.
+        """
+        box = rect.adjusted(2, 2, -2, -2)
+        outline = self._selection_text if on_highlight else self._text_muted
+        if checked:
+            painter.setBrush(self._accent)
+            painter.setPen(QPen(outline if on_highlight else self._accent, 1.0))
+        else:
+            painter.setBrush(self._input_bg)
+            painter.setPen(QPen(outline, 1.0))
+        painter.drawRoundedRect(box, 3, 3)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if checked:
+            pen = QPen(self._on_accent, max(1.6, box.width() / 8))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            w, h = box.width(), box.height()
+            painter.drawPolyline(
+                [
+                    QPointF(box.x() + w * 0.24, box.y() + h * 0.54),
+                    QPointF(box.x() + w * 0.44, box.y() + h * 0.74),
+                    QPointF(box.x() + w * 0.78, box.y() + h * 0.30),
+                ]
+            )
 
     def _draw_button(
         self,
@@ -571,13 +634,23 @@ class StreamRowDelegate(QStyledItemDelegate):
             else:
                 rect_width = 600
 
-        # Check cache
-        cache_key = (livestream.stream_key, rect_width, self._get_settings_hash())
+        # Check cache. Whether the row has a title line is part of the key: a
+        # row first measured while offline must not keep its one-line height
+        # once the channel goes live.
+        style = self._get_style_config()
+        has_title_row = bool(
+            style["show_title"] and livestream.live and (livestream.game or livestream.title)
+        )
+        cache_key = (
+            livestream.stream_key,
+            rect_width,
+            self._get_settings_hash(),
+            has_title_row,
+        )
         if cache_key in self._size_cache:
             return self._size_cache[cache_key]
 
         # Calculate height using cached font metrics
-        style = self._get_style_config()
         font_size = self._get_font_size()
         scale = self._get_scale()
         fm, title_fm = self._get_font_metrics(font_size)
@@ -587,7 +660,7 @@ class StreamRowDelegate(QStyledItemDelegate):
         height = fm.height() + margin_v * 2
 
         # Add title row height for DEFAULT style when live
-        if style["show_title"] and livestream.live and (livestream.game or livestream.title):
+        if has_title_row:
             height += title_fm.height() + 4
 
         result = QSize(rect_width, height)
@@ -634,7 +707,9 @@ class StreamRowDelegate(QStyledItemDelegate):
         # Check play/stop button
         if "play" in rects and rects["play"].contains(pos):
             if is_playing:
-                self.stop_clicked.emit(channel.unique_key)
+                # The launcher tracks what it is playing by stream_key, which
+                # for a live YouTube stream is not the channel's unique_key.
+                self.stop_clicked.emit(livestream.stream_key)
             else:
                 self.play_clicked.emit(livestream)
             return True
@@ -663,14 +738,54 @@ class StreamRowDelegate(QStyledItemDelegate):
 
         return False
 
-    # Button tooltip labels
-    _BUTTON_TOOLTIPS = {
-        "browser": "Browser",
-        "chat": "Chat",
-        "favorite": "Favorite",
-        "auto_launch": "Auto Play",
-        "play": "Play",
-    }
+    def _player_name(self) -> str:
+        """The configured player as a short name ("mpv"), for tooltips."""
+        player = str(self._settings.streamlink.player or "").strip()
+        name = os.path.basename(player.replace("\\", "/").rstrip("/"))
+        return name or "the video player"
+
+    def button_tooltip(self, button: str, livestream: Livestream, is_playing: bool) -> str:
+        """What a row button does right now, for the row it is on.
+
+        The buttons are single letters and glyphs, so the tooltip is the only
+        place that says what they are; it also has to say which way a toggle
+        will go.
+        """
+        channel = livestream.channel
+        if button == "browser":
+            return "Open channel page in browser"
+        if button == "chat":
+            return "Open chat"
+        if button == "favorite":
+            return "Remove from favorites" if channel.favorite else "Add to favorites"
+        if button == "auto_launch":
+            if not channel.auto_launch:
+                state = "off"
+            elif self._settings.streamlink.auto_play_enabled:
+                state = "on"
+            else:
+                state = "on, but auto-play is paused for all channels"
+            return (
+                f"Auto-play: start the player automatically when this channel goes live ({state})"
+            )
+        if button == "play":
+            if is_playing:
+                return "Stop playback"
+            if not livestream.live:
+                return "Shown as offline: playing asks first, in case it has just gone live"
+            return f"Play in {self._player_name()}"
+        if button == "checkbox":
+            return "Select this channel"
+        return ""
+
+    @staticmethod
+    def hint_tooltip(part: str, livestream: Livestream) -> str:
+        """Tooltip for a part of the row that is not a button."""
+        if part == "platform":
+            return livestream.channel.platform.label
+        if part == "live":
+            return "Live" if livestream.live else "Offline"
+        return ""
 
     def helpEvent(  # noqa: N802
         self,
@@ -694,10 +809,15 @@ class StreamRowDelegate(QStyledItemDelegate):
         rects = self._button_rects.get(row, {})
         for btn_name, rect in rects.items():
             if rect.contains(pos):
-                tooltip = self._BUTTON_TOOLTIPS.get(btn_name, "")
+                tooltip = self.button_tooltip(btn_name, livestream, bool(index.data(PlayingRole)))
                 if tooltip:
-                    QToolTip.showText(event.globalPos(), tooltip, view)
+                    # The player name comes from settings; show it literally
+                    QToolTip.showText(event.globalPos(), plain_tooltip(tooltip), view)
                     return True
+        for part, rect in self._hint_rects.get(row, {}).items():
+            if rect.contains(pos):
+                QToolTip.showText(event.globalPos(), self.hint_tooltip(part, livestream), view)
+                return True
 
         # Show "Currently playing" tooltip for playing channels
         if index.data(PlayingRole):
@@ -719,9 +839,10 @@ class StreamRowDelegate(QStyledItemDelegate):
                 return False
             if livestream.room_status not in ("public", "offline", "checking"):
                 label = livestream.room_status.replace("_", " ").title()
+                # room_status is whatever the Chaturbate API sent
                 QToolTip.showText(
                     event.globalPos(),
-                    f"Room is in a {label} show \u2014 stream unavailable",
+                    plain_tooltip(f"Room is in a {label} show \u2014 stream unavailable"),
                     view,
                 )
                 return True
@@ -732,3 +853,4 @@ class StreamRowDelegate(QStyledItemDelegate):
     def clear_button_rects(self) -> None:
         """Clear cached button rects (call on scroll or model reset)."""
         self._button_rects.clear()
+        self._hint_rects.clear()

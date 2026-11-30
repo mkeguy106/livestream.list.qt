@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
@@ -9,6 +10,17 @@ if TYPE_CHECKING:
     from ..models import ChatEmote
 else:
     ChatEmote = object  # type: ignore[misc]
+
+# A token is a link if it carries any scheme (ftp:// as much as https://) or a
+# bare "www." host. The lookbehind keeps "awww." from counting.
+_LINK_RE = re.compile(r"://|(?<!\w)www\.\w", re.IGNORECASE)
+
+_APOSTROPHES = frozenset({"'", "\u2019"})
+
+# Wrapping punctuation is stripped to find an emote inside, e.g. (":)"). Trying
+# every left/right pair is quadratic in the length of the run, so a message of
+# brackets cost milliseconds on the GUI thread; nobody wraps an emote this deep.
+_MAX_TRIM_PER_SIDE = 4
 
 
 def find_third_party_emotes(
@@ -46,10 +58,15 @@ def find_third_party_emotes(
         trim_chars = "[](){}<>\"'`"
         left_max = 0
         right_max = 0
-        while left_max < len(segment) and segment[left_max] in trim_chars:
+        while (
+            left_max < _MAX_TRIM_PER_SIDE
+            and left_max < len(segment)
+            and segment[left_max] in trim_chars
+        ):
             left_max += 1
         while (
-            right_max < len(segment) - left_max
+            right_max < _MAX_TRIM_PER_SIDE
+            and right_max < len(segment) - left_max
             and segment[len(segment) - 1 - right_max] in trim_chars
         ):
             right_max += 1
@@ -69,6 +86,15 @@ def find_third_party_emotes(
                     best = (seg_start + lt, seg_start + len(segment) - r, candidate)
         return best
 
+    def joined_by_apostrophe(segments: list[tuple[int, int, bool]], left: int) -> bool:
+        """True if segments left..left+2 read word, apostrophe, word."""
+        if left < 0 or left + 2 >= len(segments):
+            return False
+        mid_start, mid_end, _ = segments[left + 1]
+        return (
+            segments[left][2] and segments[left + 2][2] and text[mid_start:mid_end] in _APOSTROPHES
+        )
+
     i = 0
     n = len(text)
     while i < n:
@@ -80,7 +106,8 @@ def find_third_party_emotes(
             i += 1
         run_end = i
         token = text[run_start:run_end]
-        if "http://" in token or "https://" in token:
+        # Links and @mentions are never emotes, whatever words they contain.
+        if token[0] == "@" or _LINK_RE.search(token):
             continue
 
         segments: list[tuple[int, int, bool]] = []
@@ -114,12 +141,10 @@ def find_third_party_emotes(
             seg_start, seg_end, is_word = segments[idx]
             seg_text = text[seg_start:seg_end]
 
-            if (
-                is_word
-                and idx + 2 < len(segments)
-                and not segments[idx + 1][2]
-                and text[segments[idx + 1][0] : segments[idx + 1][1]] in {"'", "’"}
-                and segments[idx + 2][2]
+            # Neither half of a contraction is an emote: not the "it" of
+            # "it's", and not the "s" either.
+            if is_word and (
+                joined_by_apostrophe(segments, idx) or joined_by_apostrophe(segments, idx - 2)
             ):
                 idx += 1
                 continue

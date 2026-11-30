@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,6 +31,7 @@ from PySide6.QtWidgets import (
 from ...chat.emotes.cache import EmoteCache
 from ...chat.models import ChatBadge, ChatEmote, ChatMessage
 from ...core.settings import BuiltinChatSettings
+from ..safe_text import plain_tooltip
 from ..theme import get_theme
 from .message_model import MessageRole
 
@@ -45,8 +48,10 @@ MOD_BADGE_NAMES = {"moderator", "vip", "staff", "admin", "broadcaster"}
 # Badge IDs that use QPainter fallback icons (YouTube badges without image URLs)
 FALLBACK_BADGE_IDS = {"owner", "moderator", "verified", "member"}
 
-# URL detection
-URL_RE = re.compile(r'https?://[^\s<>\[\]"\'`)\]]+')
+# URL detection. Parentheses are allowed inside a URL (Wikipedia titles use
+# them); _trim_url() then drops the punctuation that merely follows a link.
+URL_RE = re.compile(r'https?://[^\s<>\[\]"\'`]+')
+_URL_TRAILING_PUNCTUATION = ".,;:!?"
 
 # @mention detection (must be at start of text or preceded by whitespace)
 MENTION_RE = re.compile(r"(?:^|(?<=\s))@(\w+)")
@@ -54,6 +59,43 @@ MENTION_RE = re.compile(r"(?:^|(?<=\s))@(\w+)")
 # Shared alignment flags
 ALIGN_LEFT_VCENTER = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 ALIGN_WRAP = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap
+
+
+# One laid-out piece of message text: (text, x, y, width, word_start, word_end).
+# word_start/word_end are the absolute character range of the whole word the
+# piece came from, so a word broken across lines keeps a single link identity.
+_Chunk = tuple[str, int, int, int, int, int]
+
+_ZERO_WIDTH_JOINER = "\u200d"
+
+
+def _trim_url(url: str) -> str:
+    """Drop sentence punctuation that follows a URL rather than belonging to it.
+
+    "see https://example.com/page." links to ".../page", and a closing
+    parenthesis is kept only while it balances one inside the URL.
+    """
+    while url:
+        last = url[-1]
+        if last in _URL_TRAILING_PUNCTUATION:
+            url = url[:-1]
+        elif last == ")" and url.count(")") > url.count("("):
+            url = url[:-1]
+        else:
+            break
+    return url
+
+
+def _can_break_before(text: str, index: int) -> bool:
+    """Whether a line may break before text[index] without splitting a glyph.
+
+    Combining marks and variation selectors belong to the character before
+    them, and a zero-width joiner glues its two neighbours into one emoji.
+    """
+    char = text[index]
+    if unicodedata.category(char).startswith("M") or char == _ZERO_WIDTH_JOINER:
+        return False
+    return text[index - 1] != _ZERO_WIDTH_JOINER
 
 
 @dataclass(slots=True)
@@ -117,7 +159,6 @@ class ChatMessageDelegate(QStyledItemDelegate):
         # Cache for sizeHint calculations: (msg_id, width, settings_hash) -> QSize
         self._size_cache: dict[tuple[object, ...], QSize] = {}
         self._font_bundle: _FontBundle | None = None
-        self._settings_hash_cache: tuple[object, ...] | None = None
         self._size_cache_max = 2000
         self._scaled_cache: dict[tuple[str, int], QPixmap] = {}
         self._scaled_cache_max = 1200
@@ -381,22 +422,48 @@ class ChatMessageDelegate(QStyledItemDelegate):
         """Clear the sizeHint cache when settings change or on resize."""
         self._size_cache.clear()
         self._font_bundle = None
-        self._settings_hash_cache = None
 
     def _get_settings_hash(self) -> tuple[object, ...]:
-        """Return a tuple of settings that affect message sizing."""
-        if self._settings_hash_cache is None:
-            self._settings_hash_cache = (
-                self.settings.font_size,
-                self.settings.line_spacing,
-                self.settings.show_timestamps,
-                self.settings.timestamp_format,
-                self.settings.show_badges,
-                self.settings.show_mod_badges,
-                self.settings.show_emotes,
-                self.settings.moderated_message_display,
-            )
-        return self._settings_hash_cache
+        """Return a tuple of settings that affect message sizing.
+
+        Built on every call, never memoised: it is part of the size cache key,
+        and the settings object is shared and changed from the gear menu,
+        Preferences and zoom without this delegate being told. A remembered
+        tuple kept serving row heights computed under the old settings.
+        """
+        return (
+            self.settings.font_size,
+            self.settings.line_spacing,
+            self.settings.show_timestamps,
+            self.settings.timestamp_format,
+            self.settings.show_badges,
+            self.settings.show_mod_badges,
+            self.settings.show_emotes,
+            self.settings.moderated_message_display,
+        )
+
+    def _is_text_replaced(self, message: ChatMessage) -> bool:
+        """True when paint() shows "<message deleted>" instead of the text."""
+        return message.is_moderated and self.settings.moderated_message_display == "truncated"
+
+    @staticmethod
+    def _system_text_line_count(
+        fb: _FontBundle, system_text: str, width: int, line_height: int
+    ) -> int:
+        """Number of line_height rows the word-wrapped system text needs.
+
+        paint() draws the text word-wrapped, so it is measured the same way.
+        Dividing the unwrapped width by the row width came up a line short
+        whenever a word had to move to the next line, clipping the last line.
+        """
+        if width <= 0 or line_height <= 0:
+            return 1
+        bound = fb.italic_fm.boundingRect(
+            QRect(0, 0, width, 10000),
+            Qt.TextFlag.TextWordWrap,
+            system_text,
+        )
+        return max(1, math.ceil(bound.height() / line_height))
 
     def _get_font_bundle(self, base_font: QFont) -> _FontBundle:
         """Get or create cached font bundle for the current font_size."""
@@ -602,9 +669,10 @@ class ChatMessageDelegate(QStyledItemDelegate):
         system_text_lines = 0
         has_content = True
         if message.is_system and message.system_text:
-            sys_width = fb.italic_fm.horizontalAdvance(message.system_text)
             remaining = available_width - (x - rect_x)
-            system_text_lines = max(1, int(sys_width / remaining) + 1) if remaining > 0 else 1
+            system_text_lines = self._system_text_line_count(
+                fb, message.system_text, remaining, line_height
+            )
             if message.text:
                 y += line_height * system_text_lines
                 x = rect_x
@@ -1015,6 +1083,9 @@ class ChatMessageDelegate(QStyledItemDelegate):
                 current_x += emote_w
             else:
                 emote_text = text[start:end] if end <= len(text) else emote.name
+                # An emote whose image has not loaded is measured as one
+                # unbreakable unit by sizeHint() and the hit-tests, so it is
+                # drawn as one here too.
                 current_x, current_y = self._draw_wrapping_text(
                     painter,
                     emote_text,
@@ -1026,6 +1097,7 @@ class ChatMessageDelegate(QStyledItemDelegate):
                     fm,
                     is_moderated,
                     is_selected=is_selected,
+                    break_long_words=False,
                 )
                 last_emote_rect = None
 
@@ -1053,7 +1125,13 @@ class ChatMessageDelegate(QStyledItemDelegate):
     @staticmethod
     def _get_url_ranges(text: str) -> list[tuple[int, int, str]]:
         """Find all URLs in text, returning (start, end, url) tuples."""
-        return [(m.start(), m.end(), m.group()) for m in URL_RE.finditer(text)]
+        ranges: list[tuple[int, int, str]] = []
+        for m in URL_RE.finditer(text):
+            url = _trim_url(m.group())
+            if url.endswith("://"):
+                continue  # nothing but punctuation followed the scheme
+            ranges.append((m.start(), m.start() + len(url), url))
+        return ranges
 
     @staticmethod
     def _get_mention_ranges(text: str) -> list[tuple[int, int, str]]:
@@ -1062,6 +1140,88 @@ class ChatMessageDelegate(QStyledItemDelegate):
         start/end cover the full '@username' span; username is without '@'.
         """
         return [(m.start(), m.end(), m.group(1)) for m in MENTION_RE.finditer(text)]
+
+    @staticmethod
+    def _fit_prefix(text: str, width: int, fm: QFontMetrics) -> int:
+        """How many leading characters of text fit in width (always at least 1)."""
+        low, high = 1, len(text) - 1
+        while low < high:
+            mid = (low + high + 1) // 2
+            if fm.horizontalAdvance(text[:mid]) <= width:
+                low = mid
+            else:
+                high = mid - 1
+        # Step back to a place where breaking does not split a glyph.
+        cut = low
+        while cut > 1 and not _can_break_before(text, cut):
+            cut -= 1
+        return cut if _can_break_before(text, cut) else low
+
+    def _layout_words(
+        self,
+        text: str,
+        current_x: int,
+        current_y: int,
+        start_x: int,
+        right_edge: int,
+        line_height: int,
+        fm: QFontMetrics,
+        text_offset: int = 0,
+        break_long_words: bool = True,
+    ) -> tuple[list[_Chunk], int, int]:
+        """Lay text out word by word, wrapping at right_edge.
+
+        Returns (chunks, current_x, current_y): the pieces to draw and the
+        position after the last one. text_offset is where this segment starts
+        in the full message text.
+
+        This is the only place that decides where message text wraps. paint(),
+        sizeHint() and every hit-test go through it, so what is drawn, how tall
+        the row is and what a click lands on cannot drift apart.
+
+        A word moves to the next line when it does not fit on the current one.
+        A word wider than a whole line (a long URL, unbroken spam) is then
+        broken by characters; drawn in one piece it ran past the right edge
+        and was cut off by the viewport.
+        """
+        chunks: list[_Chunk] = []
+        char_pos = 0
+        for i, word in enumerate(text.split(" ")):
+            # Add space before word (except first word if at line start after emote)
+            draw_word = word if i == 0 else " " + word
+            word_width = fm.horizontalAdvance(draw_word)
+
+            # Absolute position of the word (excluding the leading space)
+            word_start = text_offset + char_pos + (0 if i == 0 else 1)
+            word_end = word_start + len(word)
+
+            # Wrap if this word doesn't fit (but not if we're at the start of a line)
+            if current_x + word_width > right_edge and current_x > start_x:
+                current_x = start_x
+                current_y += line_height
+                # Remove leading space after wrap
+                if draw_word.startswith(" "):
+                    draw_word = draw_word[1:]
+                    word_width = fm.horizontalAdvance(draw_word)
+
+            if break_long_words:
+                while current_x + word_width > right_edge and len(draw_word) > 1:
+                    cut = self._fit_prefix(draw_word, right_edge - current_x, fm)
+                    head = draw_word[:cut]
+                    head_width = fm.horizontalAdvance(head)
+                    chunks.append((head, current_x, current_y, head_width, word_start, word_end))
+                    draw_word = draw_word[cut:]
+                    word_width = fm.horizontalAdvance(draw_word)
+                    current_x = start_x
+                    current_y += line_height
+
+            if draw_word:
+                chunks.append((draw_word, current_x, current_y, word_width, word_start, word_end))
+                current_x += word_width
+
+            char_pos += len(word) if i == 0 else 1 + len(word)
+
+        return chunks, current_x, current_y
 
     def _draw_wrapping_text(
         self,
@@ -1078,6 +1238,7 @@ class ChatMessageDelegate(QStyledItemDelegate):
         mention_ranges: list[tuple[int, int, str]] | None = None,
         text_offset: int = 0,
         is_selected: bool = False,
+        break_long_words: bool = True,
     ) -> tuple[int, int]:
         """Draw text word-by-word, wrapping to the next line as needed.
 
@@ -1086,34 +1247,23 @@ class ChatMessageDelegate(QStyledItemDelegate):
         mention_ranges are absolute (start, end, username) tuples in the full message text.
         text_offset is the position of this segment in the full message text.
         """
-        words = text.split(" ")
-        char_pos = 0
-        for i, word in enumerate(words):
-            # Add space before word (except first word if at line start after emote)
-            draw_word = word if i == 0 else " " + word
-            word_width = fm.horizontalAdvance(draw_word)
-
-            # Compute absolute position of the word (excluding leading space)
-            if i == 0:
-                abs_word_start = text_offset + char_pos
-            else:
-                abs_word_start = text_offset + char_pos + 1  # skip space
-            abs_word_end = abs_word_start + len(word)
-
-            # Wrap if this word doesn't fit (but not if we're at the start of a line)
-            if current_x + word_width > right_edge and current_x > start_x:
-                current_x = start_x
-                current_y += line_height
-                # Remove leading space after wrap
-                if draw_word.startswith(" "):
-                    draw_word = draw_word[1:]
-                    word_width = fm.horizontalAdvance(draw_word)
-
+        chunks, end_x, end_y = self._layout_words(
+            text,
+            current_x,
+            current_y,
+            start_x,
+            right_edge,
+            line_height,
+            fm,
+            text_offset,
+            break_long_words,
+        )
+        for draw_word, x, y, word_width, word_start, word_end in chunks:
             # Check if word is part of a URL
             in_url = False
             if url_ranges and not is_moderated:
                 for url_start, url_end, _ in url_ranges:
-                    if abs_word_start < url_end and abs_word_end > url_start:
+                    if word_start < url_end and word_end > url_start:
                         in_url = True
                         break
 
@@ -1121,67 +1271,33 @@ class ChatMessageDelegate(QStyledItemDelegate):
             in_mention = False
             if not in_url and mention_ranges and not is_moderated:
                 for m_start, m_end, _ in mention_ranges:
-                    if abs_word_start < m_end and abs_word_end > m_start:
+                    if word_start < m_end and word_end > m_start:
                         in_mention = True
                         break
 
-            if draw_word:
-                if in_url:
-                    saved_pen = painter.pen()
-                    url_color = self._url_color_selected if is_selected else self._url_color
-                    painter.setPen(url_color)
-                    font = painter.font()
-                    font.setUnderline(True)
-                    painter.setFont(font)
-                    painter.drawText(
-                        int(current_x),
-                        int(current_y),
-                        word_width + 2,
-                        line_height,
-                        ALIGN_LEFT_VCENTER,
-                        draw_word,
-                    )
-                    font.setUnderline(False)
-                    painter.setFont(font)
-                    painter.setPen(saved_pen)
-                elif in_mention:
-                    saved_pen = painter.pen()
-                    mention_color = self._url_color_selected if is_selected else self._url_color
-                    painter.setPen(mention_color)
-                    painter.drawText(
-                        int(current_x),
-                        int(current_y),
-                        word_width + 2,
-                        line_height,
-                        ALIGN_LEFT_VCENTER,
-                        draw_word,
-                    )
-                    painter.setPen(saved_pen)
-                elif is_moderated:
-                    self._draw_strikethrough_text(
-                        painter,
-                        current_x,
-                        current_y,
-                        word_width,
-                        line_height,
-                        draw_word,
-                        fm,
-                    )
-                else:
-                    painter.drawText(
-                        int(current_x),
-                        int(current_y),
-                        word_width + 2,
-                        line_height,
-                        ALIGN_LEFT_VCENTER,
-                        draw_word,
-                    )
-                current_x += word_width
+            if in_url:
+                saved_pen = painter.pen()
+                url_color = self._url_color_selected if is_selected else self._url_color
+                painter.setPen(url_color)
+                font = painter.font()
+                font.setUnderline(True)
+                painter.setFont(font)
+                painter.drawText(x, y, word_width + 2, line_height, ALIGN_LEFT_VCENTER, draw_word)
+                font.setUnderline(False)
+                painter.setFont(font)
+                painter.setPen(saved_pen)
+            elif in_mention:
+                saved_pen = painter.pen()
+                mention_color = self._url_color_selected if is_selected else self._url_color
+                painter.setPen(mention_color)
+                painter.drawText(x, y, word_width + 2, line_height, ALIGN_LEFT_VCENTER, draw_word)
+                painter.setPen(saved_pen)
+            elif is_moderated:
+                self._draw_strikethrough_text(painter, x, y, word_width, line_height, draw_word, fm)
+            else:
+                painter.drawText(x, y, word_width + 2, line_height, ALIGN_LEFT_VCENTER, draw_word)
 
-            # Advance char_pos
-            char_pos += len(draw_word) if i == 0 else 1 + len(word)
-
-        return current_x, current_y
+        return end_x, end_y
 
     def _paint_wrapped_text(
         self,
@@ -1264,8 +1380,14 @@ class ChatMessageDelegate(QStyledItemDelegate):
                 rect_width = 400
         available_width = max(rect_width - PADDING_H * 2, 200)
 
-        # Check cache
-        cache_key = (message.id, available_width, self._get_settings_hash())
+        # Check cache. is_moderated is part of the key because deleting a
+        # message changes its height ("truncated" shows a single line).
+        cache_key = (
+            message.id,
+            available_width,
+            message.is_moderated,
+            self._get_settings_hash(),
+        )
         if cache_key in self._size_cache:
             return self._size_cache[cache_key]
 
@@ -1278,7 +1400,8 @@ class ChatMessageDelegate(QStyledItemDelegate):
 
         badge_size = self._get_badge_size(fm)
         emote_height = self._get_emote_height(fm)
-        line_height = max(fm.height(), badge_size) + padding_v
+        text_line_height = max(fm.height(), badge_size)  # what paint() advances by
+        line_height = text_line_height + padding_v
 
         # Prefix width (timestamp + badges + username)
         prefix_width = 0
@@ -1306,7 +1429,10 @@ class ChatMessageDelegate(QStyledItemDelegate):
         if first_line_width <= 0:
             first_line_width = available_width
 
-        if self.settings.show_emotes and message.emote_positions:
+        if self._is_text_replaced(message):
+            # paint() draws "<message deleted>" on one line instead of the text
+            lines = 1
+        elif self.settings.show_emotes and message.emote_positions:
             lines = self._compute_wrapped_lines_with_emotes(
                 message.text,
                 message.emote_positions,
@@ -1344,9 +1470,10 @@ class ChatMessageDelegate(QStyledItemDelegate):
         # System text is drawn after timestamp only (before badges/username), so use ts_width_only
         extra_lines = 0
         if message.is_system and message.system_text:
-            sys_width = fb.italic_fm.horizontalAdvance(message.system_text)
             sys_available = max(available_width - ts_width_only, 200)
-            extra_lines = max(1, int(sys_width / sys_available) + 1) if sys_available > 0 else 1
+            extra_lines = self._system_text_line_count(
+                fb, message.system_text, sys_available, text_line_height
+            )
             if not message.text:
                 lines = 0  # Only system text, no user message line
 
@@ -1391,7 +1518,9 @@ class ChatMessageDelegate(QStyledItemDelegate):
                 "ffz": "FFZ",
             }
             provider = provider_names.get(emote.provider, emote.provider)
-            QToolTip.showText(event.globalPos(), f"{emote.name}\n({provider})")
+            # A Kick emote's name is whatever the chatter typed inside
+            # [emote:id:name], so it must not reach the tooltip as markup.
+            QToolTip.showText(event.globalPos(), plain_tooltip(f"{emote.name}\n({provider})"))
         else:
             QToolTip.hideText()
         return True
@@ -1407,6 +1536,8 @@ class ChatMessageDelegate(QStyledItemDelegate):
         self, pos: QPoint, option: QStyleOptionViewItem, message: ChatMessage
     ) -> ChatEmote | None:
         """Find which emote (if any) is at the given position, accounting for wrapping."""
+        if self._is_text_replaced(message):
+            return None  # the emotes are not painted
         layout = self._compute_prefix_layout(option, message)
         if not layout.has_content:
             return None
@@ -1475,7 +1606,14 @@ class ChatMessageDelegate(QStyledItemDelegate):
     def _get_url_at_position(
         self, pos: QPoint, option: QStyleOptionViewItem, message: ChatMessage
     ) -> str | None:
-        """Find which URL (if any) is at the given position, accounting for wrapping."""
+        """Find which URL (if any) is at the given position, accounting for wrapping.
+
+        A moderated message has no links: paint() draws its text struck
+        through with no link styling, or replaces it with "<message deleted>",
+        so a click must not open a URL the user can no longer see as one.
+        """
+        if message.is_moderated:
+            return None
         url_ranges = self._get_url_ranges(message.text)
         if not url_ranges:
             return None
@@ -1589,41 +1727,45 @@ class ChatMessageDelegate(QStyledItemDelegate):
         text_offset: int,
     ) -> str | None:
         """Check if pos hits any URL word in the given text segment."""
-        words = text.split(" ")
-        char_pos = 0
-        for i, word in enumerate(words):
-            draw_word = word if i == 0 else " " + word
-            word_width = fm.horizontalAdvance(draw_word)
+        return self._range_value_at_pos(
+            text,
+            current_x,
+            current_y,
+            start_x,
+            right_edge,
+            line_height,
+            fm,
+            pos,
+            url_ranges,
+            text_offset,
+        )
 
-            if i == 0:
-                abs_word_start = text_offset + char_pos
-            else:
-                abs_word_start = text_offset + char_pos + 1
-            abs_word_end = abs_word_start + len(word)
+    def _range_value_at_pos(
+        self,
+        text: str,
+        current_x: int,
+        current_y: int,
+        start_x: int,
+        right_edge: int,
+        line_height: int,
+        fm: QFontMetrics,
+        pos: QPoint,
+        ranges: list[tuple[int, int, str]],
+        text_offset: int,
+    ) -> str | None:
+        """Return the value of the URL or mention range drawn under pos, if any.
 
-            if current_x + word_width > right_edge and current_x > start_x:
-                current_x = start_x
-                current_y += line_height
-                if draw_word.startswith(" "):
-                    draw_word = draw_word[1:]
-                    word_width = fm.horizontalAdvance(draw_word)
-
-            # Check if this word is in a URL and if pos hits it
-            for url_start, url_end, url in url_ranges:
-                if abs_word_start < url_end and abs_word_end > url_start:
-                    word_rect = QRect(
-                        int(current_x),
-                        int(current_y),
-                        int(word_width),
-                        line_height,
-                    )
-                    if word_rect.contains(pos):
-                        return url
+        ranges are absolute (start, end, value) tuples in the full message text.
+        """
+        chunks, _, _ = self._layout_words(
+            text, current_x, current_y, start_x, right_edge, line_height, fm, text_offset
+        )
+        for _, x, y, word_width, word_start, word_end in chunks:
+            for range_start, range_end, value in ranges:
+                if word_start < range_end and word_end > range_start:
+                    if QRect(x, y, word_width, line_height).contains(pos):
+                        return value
                     break
-
-            current_x += word_width
-            char_pos += len(draw_word) if i == 0 else 1 + len(word)
-
         return None
 
     def _advance_wrapping_text(
@@ -1640,17 +1782,9 @@ class ChatMessageDelegate(QStyledItemDelegate):
 
         Returns (current_x, current_y) after the text.
         """
-        words = text.split(" ")
-        for i, word in enumerate(words):
-            draw_word = word if i == 0 else " " + word
-            word_width = fm.horizontalAdvance(draw_word)
-            if current_x + word_width > right_edge and current_x > start_x:
-                current_x = start_x
-                current_y += line_height
-                if draw_word.startswith(" "):
-                    draw_word = draw_word[1:]
-                    word_width = fm.horizontalAdvance(draw_word)
-            current_x += word_width
+        _, current_x, current_y = self._layout_words(
+            text, current_x, current_y, start_x, right_edge, line_height, fm
+        )
         return current_x, current_y
 
     def _get_badge_at_position(
@@ -1691,8 +1825,11 @@ class ChatMessageDelegate(QStyledItemDelegate):
     ) -> str | None:
         """Find which @mention (if any) is at the given position.
 
-        Returns the bare username (without @) if hit, else None.
+        Returns the bare username (without @) if hit, else None. A moderated
+        message has no mentions, for the same reason it has no links.
         """
+        if message.is_moderated:
+            return None
         mention_ranges = self._get_mention_ranges(message.text)
         if not mention_ranges:
             return None
@@ -1806,41 +1943,18 @@ class ChatMessageDelegate(QStyledItemDelegate):
         text_offset: int,
     ) -> str | None:
         """Check if pos hits any @mention word in the given text segment."""
-        words = text.split(" ")
-        char_pos = 0
-        for i, word in enumerate(words):
-            draw_word = word if i == 0 else " " + word
-            word_width = fm.horizontalAdvance(draw_word)
-
-            if i == 0:
-                abs_word_start = text_offset + char_pos
-            else:
-                abs_word_start = text_offset + char_pos + 1
-            abs_word_end = abs_word_start + len(word)
-
-            if current_x + word_width > right_edge and current_x > start_x:
-                current_x = start_x
-                current_y += line_height
-                if draw_word.startswith(" "):
-                    draw_word = draw_word[1:]
-                    word_width = fm.horizontalAdvance(draw_word)
-
-            for m_start, m_end, username in mention_ranges:
-                if abs_word_start < m_end and abs_word_end > m_start:
-                    word_rect = QRect(
-                        int(current_x),
-                        int(current_y),
-                        int(word_width),
-                        line_height,
-                    )
-                    if word_rect.contains(pos):
-                        return username
-                    break
-
-            current_x += word_width
-            char_pos += len(draw_word) if i == 0 else 1 + len(word)
-
-        return None
+        return self._range_value_at_pos(
+            text,
+            current_x,
+            current_y,
+            start_x,
+            right_edge,
+            line_height,
+            fm,
+            pos,
+            mention_ranges,
+            text_offset,
+        )
 
     def _compute_wrapped_lines(
         self,
@@ -1931,20 +2045,19 @@ class ChatMessageDelegate(QStyledItemDelegate):
     ) -> tuple[int, int, int]:
         """Advance line count through text with word wrapping (no drawing).
 
+        current_x is measured from the start of the text area of the current
+        line, which is line_width wide; later lines are wrap_width wide.
         Returns (current_x, lines, line_width).
         """
         if wrap_width is None:
             wrap_width = line_width
-        words = text.split(" ")
-        for i, word in enumerate(words):
-            draw_word = word if i == 0 else " " + word
-            word_width = fm.horizontalAdvance(draw_word)
-            if current_x + word_width > line_width and (current_x > 0 or line_width < wrap_width):
-                lines += 1
-                current_x = 0
-                line_width = wrap_width
-                if draw_word.startswith(" "):
-                    draw_word = draw_word[1:]
-                    word_width = fm.horizontalAdvance(draw_word)
-            current_x += word_width
-        return current_x, lines, line_width
+        # Restate the position in paint()'s terms (a full-width line whose
+        # first part is taken by the prefix) so _layout_words can do the
+        # wrapping, exactly as it does for painting.
+        indent = max(0, wrap_width - line_width)
+        _, end_x, end_line = self._layout_words(
+            text, current_x + indent, lines, 0, wrap_width, 1, fm
+        )
+        if end_line != lines:
+            return end_x, end_line, wrap_width
+        return end_x - indent, lines, line_width

@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -308,15 +309,56 @@ KWIN_SERVICE = "org.kde.KWin"
 KWIN_SCRIPTING_PATH = "/Scripting"
 KWIN_SCRIPTING_INTERFACE = "org.kde.kwin.Scripting"
 
-# Registered under our own PID so `--allow-multiple` instances don't collide.
+# Every instance gets its own service name, script name and script file, all
+# derived from one random token, so `--allow-multiple` instances don't collide.
 DBUS_SERVICE_PREFIX = "app.livestreamlist.Placement"
 DBUS_OBJECT_PATH = "/Placement"
 DBUS_INTERFACE = "app.livestreamlist.Placement"
 
+# The names every instance shared before they became per-instance. Still
+# unloaded and removed once at startup, in case an older version left them.
 SCRIPT_NAME = "livestream-list-qt-placement"
 SCRIPT_FILENAME = "kwin-placement.js"
 
+_SCRIPT_FILE_RE = re.compile(r"^kwin-placement-([0-9a-f]{12})\.js$")
+
 logger = logging.getLogger(__name__)
+
+
+def service_name_for(token: str) -> str:
+    """D-Bus name owned by the instance with this token, for as long as it runs."""
+    return f"{DBUS_SERVICE_PREFIX}.i{token}"
+
+
+def script_name_for(token: str) -> str:
+    """Name under which that instance's script is loaded into KWin."""
+    return f"{SCRIPT_NAME}-{token}"
+
+
+def script_filename_for(token: str) -> str:
+    return f"kwin-placement-{token}.js"
+
+
+def stale_script_tokens(
+    filenames: Iterable[str], own_token: str, is_running: Callable[[str], bool]
+) -> list[str]:
+    """Tokens of script files whose instance is no longer running.
+
+    A normal exit unloads its script and deletes the file. A crash does
+    neither, and a script left loaded still carries its saved placements: it
+    would move the next launch's windows to wherever the crashed one last
+    asked. ``is_running(token)`` says whether an instance still owns the
+    token's D-Bus name.
+    """
+    stale = []
+    for name in filenames:
+        match = _SCRIPT_FILE_RE.match(name)
+        if match is None:
+            continue
+        token = match.group(1)
+        if token != own_token and not is_running(token):
+            stale.append(token)
+    return stale
 
 
 # PySide6 ships a stub for ClassInfo that does not model its decorator form;
@@ -350,12 +392,19 @@ class KWinPlacement(QObject):
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self._script_path = script_dir / SCRIPT_FILENAME
         self._registry = PlacementRegistry(display_name)
         self._app_id = app_id
         # A random token, not the pid: inside Flatpak every instance sees pid
         # 2, so pid-suffixed names would collide under --allow-multiple.
-        self._service_name = f"{DBUS_SERVICE_PREFIX}.i{uuid.uuid4().hex[:12]}"
+        self._token = uuid.uuid4().hex[:12]
+        self._service_name = service_name_for(self._token)
+        # The script is per instance too. With one shared name, a second
+        # instance replaced the first one's script: the first stopped hearing
+        # where its windows were and saved a stale position on exit.
+        self._script_dir = script_dir
+        self._script_name = script_name_for(self._token)
+        self._script_path = script_dir / script_filename_for(self._token)
+        self._stale_scripts_removed = False
         self._receiver: _GeometryReceiver | None = None
         self._available: bool | None = None
         self._service_registered = False
@@ -398,7 +447,8 @@ class KWinPlacement(QObject):
     def shutdown(self) -> None:
         """Unload the KWin script and release the D-Bus name."""
         if self._service_registered:
-            self._call_kwin("unloadScript", SCRIPT_NAME)
+            self._call_kwin("unloadScript", self._script_name)
+            _unlink_quietly(self._script_path)
             bus = QDBusConnection.sessionBus()
             bus.unregisterObject(DBUS_OBJECT_PATH)
             bus.unregisterService(self._service_name)
@@ -410,6 +460,9 @@ class KWinPlacement(QObject):
         """Write the current script and (re)load it into KWin."""
         if not self._ensure_service():
             return
+        if not self._stale_scripts_removed:
+            self._stale_scripts_removed = True
+            self._remove_stale_scripts()
         config = build_config(
             app_id=self._app_id,
             captions=self._registry.known_captions(),
@@ -426,9 +479,31 @@ class KWinPlacement(QObject):
             return
         # Reloading re-attaches to windows that already exist; pending
         # placements are cleared as they are reported, so nothing moves twice.
-        self._call_kwin("unloadScript", SCRIPT_NAME)
-        self._call_kwin("loadScript", str(self._script_path), SCRIPT_NAME)
+        self._call_kwin("unloadScript", self._script_name)
+        self._call_kwin("loadScript", str(self._script_path), self._script_name)
         self._call_kwin("start")
+
+    def _remove_stale_scripts(self) -> None:
+        """Unload scripts left behind by instances that did not exit cleanly."""
+        legacy = self._script_dir / SCRIPT_FILENAME
+        if legacy.exists():
+            self._call_kwin("unloadScript", SCRIPT_NAME)
+            _unlink_quietly(legacy)
+        try:
+            names = [entry.name for entry in self._script_dir.iterdir()]
+        except OSError:
+            return
+        for token in stale_script_tokens(names, self._token, self._is_instance_running):
+            self._call_kwin("unloadScript", script_name_for(token))
+            _unlink_quietly(self._script_dir / script_filename_for(token))
+
+    @staticmethod
+    def _is_instance_running(token: str) -> bool:
+        """True if some instance still owns the D-Bus name for ``token``."""
+        interface = QDBusConnection.sessionBus().interface()
+        if interface is None:
+            return True  # Cannot tell; leave its script alone
+        return bool(interface.isServiceRegistered(service_name_for(token)).value())
 
     def _ensure_service(self) -> bool:
         """Register our D-Bus callback object, once."""
@@ -465,6 +540,13 @@ class KWinPlacement(QObject):
         reply = iface.call(method, *args)
         if reply.type() == QDBusMessage.MessageType.ErrorMessage:
             logger.debug("kwin_placement: %s failed: %s", method, reply.errorMessage())
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass  # Already gone, or not ours to remove
 
 
 def _screen_rects() -> list[Rect]:

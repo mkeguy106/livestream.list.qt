@@ -9,6 +9,7 @@ import logging
 import os
 import stat
 import sys
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -25,14 +26,23 @@ KEY_TWITCH_CLIENT_SECRET = "twitch_client_secret"
 KEY_KICK_CLIENT_SECRET = "kick_client_secret"
 
 _keyring_available: bool | None = None
+# When the probe last failed (monotonic seconds). A failure is only remembered
+# for PROBE_RETRY_SECONDS: a wallet that was locked or still starting at login
+# must not leave secrets in the plaintext fallback for the rest of the session.
+_keyring_checked_at: float = 0.0
+PROBE_RETRY_SECONDS = 60.0
+_monotonic = time.monotonic
 
 
 def _check_keyring() -> bool:
     """Check if keyring is available and functional."""
-    global _keyring_available
-    if _keyring_available is not None:
-        return _keyring_available
+    global _keyring_available, _keyring_checked_at
+    if _keyring_available:
+        return True
+    if _keyring_available is False and _monotonic() - _keyring_checked_at < PROBE_RETRY_SECONDS:
+        return False
 
+    available = False
     try:
         import keyring
         from keyring.backends.fail import Keyring as FailKeyring
@@ -40,23 +50,22 @@ def _check_keyring() -> bool:
         backend = keyring.get_keyring()
         if isinstance(backend, FailKeyring):
             logger.info("Keyring backend is FailKeyring - keyring unavailable")
-            _keyring_available = False
-            return False
-
-        # Test with a probe write/read/delete
-        keyring.set_password(SERVICE_NAME, "_probe", "test")
-        result = keyring.get_password(SERVICE_NAME, "_probe")
-        keyring.delete_password(SERVICE_NAME, "_probe")
-        _keyring_available = result == "test"
-        if _keyring_available:
-            logger.info(f"Keyring available: {type(backend).__name__}")
         else:
-            logger.info("Keyring probe failed")
+            # Test with a probe write/read/delete
+            keyring.set_password(SERVICE_NAME, "_probe", "test")
+            result = keyring.get_password(SERVICE_NAME, "_probe")
+            keyring.delete_password(SERVICE_NAME, "_probe")
+            available = result == "test"
+            if available:
+                logger.info(f"Keyring available: {type(backend).__name__}")
+            else:
+                logger.info("Keyring probe failed")
     except Exception as e:
         logger.info(f"Keyring unavailable: {e}")
-        _keyring_available = False
 
-    return _keyring_available
+    _keyring_available = available
+    _keyring_checked_at = _monotonic()
+    return available
 
 
 def store_secret(key: str, value: str) -> bool:

@@ -13,7 +13,7 @@ from typing import Any
 import aiohttp
 from PySide6.QtCore import QObject
 
-from ...core.models import StreamPlatform
+from ...core.models import StreamPlatform, is_youtube_channel_id
 from ...core.settings import YouTubeSettings
 from ..emotes.image import ImageSet, ImageSpec
 from ..models import ChatBadge, ChatEmote, ChatMessage, ChatRoomState, ChatUser
@@ -855,7 +855,7 @@ class YouTubeChatConnection(BaseChatConnection):
             # Fallback: try browseEndpoint pairing with datasyncId (UC channel IDs)
             if not detected_handle and self._datasync_id:
                 channel_id = self._datasync_id.split("||")[0].strip()
-                if channel_id.startswith("UC"):
+                if is_youtube_channel_id(channel_id):
                     detected_handle = _extract_handle_for_channel(channel_id, html)
             if detected_handle:
                 logger.info(f"YouTube handle detected: @{detected_handle}")

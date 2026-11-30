@@ -11,7 +11,7 @@ import aiohttp
 
 from ..core.models import Channel, Livestream, StreamPlatform
 from ..core.settings import TwitchSettings
-from .base import BaseApiClient, safe_json
+from .base import BaseApiClient, describe_error, safe_json
 from .oauth_server import OAuthServer
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,10 @@ OAUTH_SCOPES = (
     "user:read:follows chat:read chat:edit user:read:emotes"
     " user:manage:whispers channel:read:hype_train"
 )
+
+
+class _StatusBatchError(Exception):
+    """A status batch that got no usable answer, so its channels' state is unknown."""
 
 
 class TwitchApiClient(BaseApiClient):
@@ -105,6 +109,21 @@ class TwitchApiClient(BaseApiClient):
                 return False
         except aiohttp.ClientError:
             return False
+
+    async def ready_for_status(self) -> bool:
+        """Live status comes from unauthenticated GraphQL, so it is always available.
+
+        A stored token that has expired or been revoked, or id.twitch.tv being
+        unreachable, must not take every Twitch channel offline. The token is
+        still validated here, as it always was, because that keeps login_name
+        current; the outcome just no longer gates the status lookup.
+        """
+        if self.settings.access_token:
+            try:
+                await self.is_authorized()
+            except Exception as e:
+                logger.debug(f"Twitch token validation failed: {describe_error(e)}")
+        return True
 
     async def _fetch_display_name(self, user_id: str) -> str | None:
         """Fetch the properly-cased display_name for a user from /helix/users."""
@@ -211,6 +230,10 @@ class TwitchApiClient(BaseApiClient):
                     logger.error("Token validation failed")
                     self.settings.access_token = ""
                     return False
+            elif server.error:
+                # Denied or rejected: the wait ended early, it did not time out
+                logger.error("OAuth login failed: %.200s", server.error)
+                return False
             else:
                 logger.error("OAuth login timed out")
                 return False
@@ -363,7 +386,12 @@ class TwitchApiClient(BaseApiClient):
             return None
 
     async def _get_streams_gql_batch(self, logins: list[str]) -> dict[str, dict[str, Any] | None]:
-        """Get stream info for multiple channels via GraphQL in a single request."""
+        """Get stream info for multiple channels via GraphQL in a single request.
+
+        Maps each lowercased login Twitch answered for to its user data, or to
+        None when Twitch says there is no such user. Raises _StatusBatchError
+        when the request produced no usable answer.
+        """
         if not logins:
             return {}
 
@@ -405,26 +433,43 @@ class TwitchApiClient(BaseApiClient):
                 if resp.status != 200:
                     body = (await resp.text())[:500]
                     logger.warning(f"GraphQL batch query failed with status {resp.status}: {body}")
-                    return {}
+                    raise _StatusBatchError(f"HTTP {resp.status}")
 
                 data = await safe_json(resp)
                 if not data or not isinstance(data, dict):
-                    return {}
-                users = (data.get("data") or {}).get("users") or []
+                    raise _StatusBatchError("Invalid JSON response")
+                errors = data.get("errors")
+                users = (data.get("data") or {}).get("users")
+                if not isinstance(users, list):
+                    # HTTP 200 with an "errors" body and no data.
+                    logger.warning(f"GraphQL batch query returned no users: {str(errors)[:500]}")
+                    raise _StatusBatchError("GraphQL error")
 
-                # users is positional: one entry per requested login, null for
-                # logins that don't exist (banned, renamed, deleted).
+                # Twitch answers with one entry per requested login, null for
+                # logins that don't exist (banned, renamed, deleted). Match on
+                # the login each entry carries rather than its position, so an
+                # omitted or deduplicated entry cannot shift every status after
+                # it onto the wrong channel.
+                by_login = {
+                    str(user["login"]).lower(): user
+                    for user in users
+                    if isinstance(user, dict) and user.get("login")
+                }
                 result: dict[str, dict[str, Any] | None] = {}
-                for login, user in zip(logins, users):
-                    result[login.lower()] = user
+                for login in logins:
+                    user = by_login.get(login.lower())
+                    # With errors in the body a missing entry may be a failed
+                    # lookup rather than an unknown login: leave it unanswered.
+                    if user is not None or not errors:
+                        result[login.lower()] = user
 
                 return result
 
         try:
             return await self._retry_with_backoff(do_request)
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            logger.warning(f"GraphQL batch query error after retries: {e}")
-            return {}
+            logger.warning(f"GraphQL batch query error after retries: {describe_error(e)}")
+            raise _StatusBatchError(describe_error(e)) from e
 
     async def _get_users_by_ids(self, user_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Get multiple users by their IDs."""
@@ -541,22 +586,28 @@ class TwitchApiClient(BaseApiClient):
 
             # Handle exceptions from gather
             if isinstance(batch_results, BaseException):
-                logger.error(f"Twitch batch {batch_idx} failed: {batch_results}")
-                # Mark all channels in this batch as offline with error
+                logger.error(f"Twitch batch {batch_idx} failed: {describe_error(batch_results)}")
+                # State unknown for every channel in this batch: say so with an
+                # error rather than reporting them offline.
                 for login in batch_logins:
                     channel = channel_map[login.lower()]
                     result.append(
                         Livestream(
                             channel=channel,
                             live=False,
-                            error_message=str(batch_results),
+                            error_message=describe_error(batch_results),
                         )
                     )
                 continue
 
             for login in batch_logins:
                 channel = channel_map[login.lower()]
-                user_data = batch_results.get(login.lower())
+                if login.lower() not in batch_results:
+                    result.append(
+                        Livestream(channel=channel, live=False, error_message="GraphQL error")
+                    )
+                    continue
+                user_data = batch_results[login.lower()]
 
                 if user_data:
                     stream = user_data.get("stream")

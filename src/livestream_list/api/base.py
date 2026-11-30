@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
@@ -36,10 +37,26 @@ async def safe_json(resp: aiohttp.ClientResponse) -> dict[str, Any] | list[Any] 
         return None
 
 
+def describe_error(error: BaseException) -> str:
+    """Text for Livestream.error_message; never empty.
+
+    str() of a bare asyncio.TimeoutError is "", and an empty error_message
+    reads as "no error", which would record the failed poll as a real offline.
+    """
+    return str(error) or type(error).__name__
+
+
 # Retry configuration
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_BASE_DELAY = 1.0  # seconds
 DEFAULT_MAX_DELAY = 10.0  # seconds
+
+# Retries are for one flaky request, not for a platform that is down. Once this
+# many operations in a row have used up every retry, later ones get a single
+# attempt until something succeeds. Without it each channel of a dead platform
+# sleeps 1+2+4s holding its concurrency slot (about 70s per 100 Kick channels),
+# and the refresh waits on every platform.
+RETRY_EXHAUSTED_LIMIT = 3
 
 T = TypeVar("T")
 
@@ -48,7 +65,19 @@ class BaseApiClient(ABC):
     """Abstract base class for streaming platform API clients."""
 
     def __init__(self) -> None:
+        # One session per event loop. The clients are shared by every
+        # AsyncWorker thread, each running its own loop, and an aiohttp session
+        # only works on the loop that created it: handing a refresh the session
+        # of a worker that started mid-flight failed every request in progress.
+        # Each entry also records the thread that created it, so reset_session()
+        # can tell which sessions belong to its caller.
+        self._loop_sessions: dict[asyncio.AbstractEventLoop, tuple[int, aiohttp.ClientSession]] = {}
+        self._sessions_lock = threading.Lock()
+        # An explicitly injected session (tests). Takes precedence when set, and
+        # is never closed or dropped by this class.
         self._session: aiohttp.ClientSession | None = None
+        # Operations in a row that failed every retry (see RETRY_EXHAUSTED_LIMIT).
+        self._retries_exhausted_in_a_row = 0
 
     @property
     @abstractmethod
@@ -64,44 +93,56 @@ class BaseApiClient(ABC):
 
     @property
     def session(self) -> aiohttp.ClientSession:
-        """Get or create the HTTP session."""
-        if self._session is None or self._session.closed:
+        """Get or create the HTTP session for the running event loop.
+
+        Must be called from a coroutine: the session belongs to that loop.
+        """
+        if self._session is not None and not self._session.closed:
+            return self._session
+
+        loop = asyncio.get_running_loop()
+        with self._sessions_lock:
+            entry = self._loop_sessions.get(loop)
+            if entry is not None and not entry[1].closed:
+                return entry[1]
             # Use explicit timeout to avoid Python 3.11 compatibility issues
             timeout = aiohttp.ClientTimeout(total=30)
             connector = aiohttp.TCPConnector(limit=50)
-            self._session = aiohttp.ClientSession(timeout=timeout, connector=connector)
-        return self._session
+            session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+            self._loop_sessions[loop] = (threading.get_ident(), session)
+            return session
 
     async def close(self) -> None:
-        """Close the HTTP session."""
-        if self._session and not self._session.closed:
-            try:
-                await self._session.close()
-                # Allow time for underlying connections to fully close
-                # This prevents "Unclosed connector" warnings from aiohttp
-                await asyncio.sleep(0.1)
-            except RuntimeError as e:
-                # Session may be attached to a different event loop
-                # This can happen when sessions are created in worker threads
-                # Just log and continue - the session will be garbage collected
-                if "attached to a different loop" in str(e):
-                    logger.debug(f"Session attached to different loop, skipping close: {e}")
-                else:
-                    raise
-            finally:
-                self._session = None
+        """Close the running event loop's HTTP session.
+
+        Sessions that belong to other loops are left alone: another worker
+        thread may be in the middle of a request on one.
+        """
+        with self._sessions_lock:
+            entry = self._loop_sessions.pop(asyncio.get_running_loop(), None)
+        if entry is None or entry[1].closed:
+            return
+        await entry[1].close()
+        # Allow time for underlying connections to fully close
+        # This prevents "Unclosed connector" warnings from aiohttp
+        await asyncio.sleep(0.1)
 
     def reset_session(self) -> None:
-        """Reset the HTTP session.
+        """Forget the calling thread's HTTP session without closing it.
 
-        This should be called before running async operations in a new event loop
-        to avoid 'attached to a different event loop' errors with aiohttp.
-        The session will be lazily recreated on next access.
+        Call before and after running an event loop on a worker thread; the
+        session is lazily recreated on next access. Only sessions created on
+        the calling thread are dropped, plus any whose loop has since been
+        closed, so a worker that is mid-request on another thread keeps its
+        session.
 
         Note: Call close() first if the session's event loop is still running.
-        This method is intended for use after the loop has been closed.
         """
-        self._session = None
+        thread_id = threading.get_ident()
+        with self._sessions_lock:
+            for loop, (owner, _session) in list(self._loop_sessions.items()):
+                if owner == thread_id or loop.is_closed():
+                    del self._loop_sessions[loop]
 
     async def _retry_with_backoff(
         self,
@@ -131,9 +172,14 @@ class BaseApiClient(ABC):
         """
         last_exception = None
 
+        if self._retries_exhausted_in_a_row >= RETRY_EXHAUSTED_LIMIT:
+            max_retries = 0
+
         for attempt in range(max_retries + 1):
             try:
-                return await operation()
+                result = await operation()
+                self._retries_exhausted_in_a_row = 0
+                return result
             except retryable_exceptions as e:
                 last_exception = e
 
@@ -146,6 +192,7 @@ class BaseApiClient(ABC):
                     )
                     await asyncio.sleep(delay)
                 else:
+                    self._retries_exhausted_in_a_row += 1
                     logger.error(
                         f"{self.name}: All {max_retries + 1} attempts failed. Last error: {e}"
                     )
@@ -206,6 +253,14 @@ class BaseApiClient(ABC):
     async def authorize(self) -> bool:
         """Authorize the client. Returns True on success."""
         ...
+
+    async def ready_for_status(self) -> bool:
+        """Whether get_livestreams() can be attempted.
+
+        By default the client must be authorized, or able to authorize itself.
+        Clients whose live-status lookups need no credentials override this.
+        """
+        return await self.is_authorized() or await self.authorize()
 
     @abstractmethod
     async def get_channel_info(self, channel_id: str) -> Channel | None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..gui.theme import ThemeColors
 
-from .settings import get_config_dir
+from .settings import get_config_dir, is_hex_color
 
 # All ThemeColors field names, in order for iteration
 THEME_COLOR_FIELDS: list[str] = [
@@ -57,6 +58,7 @@ THEME_COLOR_FIELDS: list[str] = [
     "platform_kick",
     "platform_chaturbate",
 ]
+_THEME_COLOR_FIELD_SET = frozenset(THEME_COLOR_FIELDS)
 
 # Color categories for grouped display in the editor UI
 THEME_COLOR_CATEGORIES: dict[str, list[str]] = {
@@ -167,20 +169,63 @@ class ThemeData:
             "slug": self.slug,
             "author": self.author,
             "base": self.base,
-            "colors": dict(self.colors),
+            "colors": _safe_colors(self.colors),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ThemeData:
-        """Deserialize from dict."""
+        """Deserialize from dict.
+
+        Theme files are shared between people, so nothing in one is trusted:
+        the slug becomes a plain file name, and only known colour fields
+        holding real colours are kept (the base theme fills in the rest).
+        """
+        if not isinstance(data, dict):
+            raise ValueError("not a theme file: expected a JSON object")
+        name = data.get("name")
+        slug = data.get("slug")
+        author = data.get("author")
         return cls(
-            name=data.get("name", "Untitled"),
-            slug=data.get("slug", ""),
-            author=data.get("author", ""),
-            base=data.get("base", "dark"),
+            name=name if isinstance(name, str) and name.strip() else "Untitled",
+            slug=_safe_slug(slug) if isinstance(slug, str) and slug else "",
+            author=author if isinstance(author, str) else "",
+            base="light" if data.get("base") == "light" else "dark",
             builtin=False,
-            colors=dict(data.get("colors", {})),
+            colors=_safe_colors(data.get("colors")),
         )
+
+
+# A colour is a hex value or a plain colour name ("red", "transparent"), which
+# is what the theme editor's text boxes accept. Nothing else: these strings are
+# pasted into the application stylesheet, where "#444; } QPushButton { ..."
+# would add rules of its own.
+_COLOR_NAME_RE = re.compile(r"[A-Za-z]{1,32}")
+# A slug that is already a plain file name is kept as it is.
+_SAFE_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _is_safe_color(value: object) -> bool:
+    return is_hex_color(value) or (
+        isinstance(value, str) and _COLOR_NAME_RE.fullmatch(value) is not None
+    )
+
+
+def _safe_colors(colors: object) -> dict[str, str]:
+    """Keep only known colour fields whose values are real colours."""
+    if not isinstance(colors, dict):
+        return {}
+    return {
+        key: value
+        for key, value in colors.items()
+        if key in _THEME_COLOR_FIELD_SET and _is_safe_color(value)
+    }
+
+
+def _safe_slug(slug: str) -> str:
+    """Turn a slug from a file into one that can only name a file in the themes folder."""
+    if _SAFE_SLUG_RE.fullmatch(slug):
+        return slug
+    return _name_to_slug(slug)
 
 
 def _name_to_slug(name: str) -> str:
@@ -579,7 +624,9 @@ def theme_data_to_theme_colors(data: ThemeData) -> ThemeColors:
 
     base_colors = _DARK_COLORS if data.base == "dark" else _LIGHT_COLORS
     merged = dict(base_colors)
-    merged.update(data.colors)
+    # Checked here as well as on load: the theme editor fills data.colors
+    # straight from its text boxes, and this is where they become stylesheet.
+    merged.update(_safe_colors(data.colors))
     return ThemeColors(**{k: merged[k] for k in THEME_COLOR_FIELDS})
 
 
@@ -620,14 +667,34 @@ def list_all_themes() -> list[ThemeData]:
     return themes
 
 
+def _theme_path(slug: str) -> Path | None:
+    """Where the theme ``slug`` lives, or None if the slug is not a plain file name.
+
+    A slug with a path separator, or an absolute one, would name a file
+    outside the themes folder; saving or deleting through it could replace or
+    remove settings.json.
+    """
+    if not isinstance(slug, str) or not slug:
+        return None
+    file_name = f"{slug}.json"
+    path = get_themes_dir() / file_name
+    if path.name != file_name or path.parent != get_themes_dir():
+        return None
+    return path
+
+
 def load_theme_file(path: Path) -> ThemeData:
     """Load a single theme JSON file."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     td = ThemeData.from_dict(data)
-    # Derive slug from filename if not set
-    if not td.slug:
+    if _theme_path(path.stem) == path:
+        # A theme in the themes folder is saved, deleted and looked up as
+        # <slug>.json, so its file name is its slug whatever the file claims.
         td.slug = path.stem
+    elif not td.slug:
+        # Derive slug from filename if not set
+        td.slug = _name_to_slug(path.stem)
     return td
 
 
@@ -635,9 +702,12 @@ def save_theme_file(data: ThemeData) -> Path:
     """Save a theme to the themes directory (atomic write). Returns the path."""
     if not data.slug:
         data.slug = _name_to_slug(data.name)
+    dest = _theme_path(data.slug)
+    if dest is None:
+        data.slug = _name_to_slug(data.slug)
+        dest = get_themes_dir() / f"{data.slug}.json"
     themes_dir = get_themes_dir()
     themes_dir.mkdir(parents=True, exist_ok=True)
-    dest = themes_dir / f"{data.slug}.json"
 
     fd, tmp_path = tempfile.mkstemp(dir=themes_dir, suffix=".tmp", prefix="theme_")
     try:
@@ -655,8 +725,8 @@ def save_theme_file(data: ThemeData) -> Path:
 
 def delete_theme_file(slug: str) -> bool:
     """Delete a custom theme file. Returns True if deleted."""
-    path = get_themes_dir() / f"{slug}.json"
-    if path.exists():
+    path = _theme_path(slug)
+    if path is not None and path.exists():
         path.unlink()
         return True
     return False

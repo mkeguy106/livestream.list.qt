@@ -14,10 +14,10 @@ from typing import Any
 
 import aiohttp
 
-from ..core.models import Channel, Livestream, StreamPlatform
+from ..core.models import Channel, Livestream, StreamPlatform, is_youtube_channel_id
 from ..core.platform import SUBPROCESS_NO_WINDOW
 from ..core.settings import YouTubeSettings
-from .base import BaseApiClient, safe_json
+from .base import BaseApiClient, describe_error, safe_json
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 PLAYER_RESPONSE_RE = re.compile(r"var ytInitialPlayerResponse\s*=\s*(\{.+?\});", re.DOTALL)
 # ytInitialData contains page structure (used as fallback)
 INITIAL_DATA_RE = re.compile(r"var ytInitialData\s*=\s*({.+?});</script>", re.DOTALL)
+
+# error_message for a channel whose live page could not be read at all.
+SCRAPE_FAILED = "Could not read the channel's live page"
 
 
 class YouTubeApiClient(BaseApiClient):
@@ -136,7 +139,7 @@ class YouTubeApiClient(BaseApiClient):
 
     def _build_channel_live_url(self, channel_id: str) -> str:
         """Build the /live URL for a channel."""
-        if channel_id.startswith("UC"):
+        if is_youtube_channel_id(channel_id):
             return f"https://www.youtube.com/channel/{channel_id}/live"
         elif channel_id.startswith("@"):
             return f"https://www.youtube.com/{channel_id}/live"
@@ -324,7 +327,7 @@ class YouTubeApiClient(BaseApiClient):
 
     async def _fetch_concurrent_live_video_ids(self, channel_id: str) -> list[str]:
         """Fetch all currently-live video IDs from the channel's /streams tab."""
-        if channel_id.startswith("UC"):
+        if is_youtube_channel_id(channel_id):
             url = f"https://www.youtube.com/channel/{channel_id}/streams"
         elif channel_id.startswith("@"):
             url = f"https://www.youtube.com/{channel_id}/streams"
@@ -527,7 +530,7 @@ class YouTubeApiClient(BaseApiClient):
             return Livestream(
                 channel=channel,
                 live=False,
-                error_message=str(e),
+                error_message=describe_error(e),
             )
 
     async def _get_last_video_date(self, channel: Channel) -> datetime | None:
@@ -537,7 +540,7 @@ class YouTubeApiClient(BaseApiClient):
         rather than regular video uploads.
         """
         channel_id = channel.channel_id
-        if channel_id.startswith("UC"):
+        if is_youtube_channel_id(channel_id):
             url = f"https://www.youtube.com/channel/{channel_id}/streams"
         elif channel_id.startswith("@"):
             url = f"https://www.youtube.com/{channel_id}/streams"
@@ -578,7 +581,7 @@ class YouTubeApiClient(BaseApiClient):
             return True  # Can't check without yt-dlp, assume yes
 
         channel_id = channel.channel_id
-        if channel_id.startswith("UC"):
+        if is_youtube_channel_id(channel_id):
             url = f"https://www.youtube.com/channel/{channel_id}/streams"
         elif channel_id.startswith("@"):
             url = f"https://www.youtube.com/{channel_id}/streams"
@@ -626,23 +629,26 @@ class YouTubeApiClient(BaseApiClient):
         results.sort(key=lambda x: x[0])
         return [ch for _, ch, has_live in results if has_live]
 
+    async def _channel_page_exists(self, url: str) -> bool:
+        """Whether a channel page answers 200 (YouTube serves 404 for unknown ones)."""
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with self.session.get(url, headers=self.SCRAPE_HEADERS, timeout=timeout) as resp:
+                if resp.status != 200:
+                    logger.debug(f"YouTube channel page returned {resp.status} for {url}")
+                return resp.status == 200
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+            logger.debug(f"Error fetching YouTube channel page {url}: {describe_error(e)}")
+            return False
+
     async def get_channel_info(self, channel_id: str) -> Channel | None:
         """
-        Get channel info using yt-dlp.
+        Get channel info using yt-dlp, or the channel page when that finds nothing.
         channel_id can be a channel ID (UC...), username, or handle (@...).
+        Returns None if the channel cannot be found.
         """
-        if not self._ytdlp_path:
-            # Fallback: just create a channel with the given ID
-            # The actual name will be resolved when we check stream status
-            display_name = channel_id.lstrip("@")
-            return Channel(
-                channel_id=channel_id,
-                platform=StreamPlatform.YOUTUBE,
-                display_name=display_name,
-            )
-
         # Build the channel URL
-        if channel_id.startswith("UC"):
+        if is_youtube_channel_id(channel_id):
             url = f"https://www.youtube.com/channel/{channel_id}"
         elif channel_id.startswith("@"):
             url = f"https://www.youtube.com/{channel_id}"
@@ -651,7 +657,9 @@ class YouTubeApiClient(BaseApiClient):
 
         # Try to get channel info by fetching the live tab
         # Using --playlist-items 0 to not actually fetch videos
-        data = await self._run_ytdlp_async(f"{url}/live", ["--playlist-items", "0"])
+        data = None
+        if self._ytdlp_path:
+            data = await self._run_ytdlp_async(f"{url}/live", ["--playlist-items", "0"])
 
         if data:
             return Channel(
@@ -660,7 +668,13 @@ class YouTubeApiClient(BaseApiClient):
                 display_name=data.get("channel", data.get("uploader", channel_id.lstrip("@"))),
             )
 
-        # Fallback: return basic channel
+        # yt-dlp prints nothing for a channel that is not live right now, so
+        # that alone does not mean the channel is missing. Ask for the channel
+        # page before adding: a typo used to be added and sat offline forever.
+        if not await self._channel_page_exists(url):
+            return None
+
+        # The actual name is resolved when we first see the channel live
         return Channel(
             channel_id=channel_id,
             platform=StreamPlatform.YOUTUBE,
@@ -683,8 +697,8 @@ class YouTubeApiClient(BaseApiClient):
             logger.debug(f"Falling back to yt-dlp for {channel.display_name}")
             return await self._get_livestream_ytdlp(channel)
 
-        # Neither method worked
-        return Livestream(channel=channel, live=False)
+        # Neither method worked: the state is unknown, which is not "offline"
+        return Livestream(channel=channel, live=False, error_message=SCRAPE_FAILED)
 
     async def _get_all_concurrent_streams(self, channel: Channel) -> list[Livestream]:
         """Get all concurrent livestreams for a YouTube channel.
@@ -699,7 +713,7 @@ class YouTubeApiClient(BaseApiClient):
             if self._ytdlp_path and self.settings.use_ytdlp_fallback:
                 fallback = await self._get_livestream_ytdlp(channel)
                 return [fallback]
-            return [Livestream(channel=channel, live=False)]
+            return [Livestream(channel=channel, live=False, error_message=SCRAPE_FAILED)]
 
         if not primary.live:
             return [primary]
@@ -740,7 +754,9 @@ class YouTubeApiClient(BaseApiClient):
                     return await self._get_all_concurrent_streams(channel)
                 except Exception as e:
                     logger.error(f"Error fetching {channel.display_name}: {e}")
-                    return [Livestream(channel=channel, live=False, error_message=str(e))]
+                    return [
+                        Livestream(channel=channel, live=False, error_message=describe_error(e))
+                    ]
 
         tasks = [fetch_with_semaphore(channel) for channel in channels]
         results = await asyncio.gather(*tasks)
@@ -861,8 +877,8 @@ class YouTubeApiClient(BaseApiClient):
                 if not channels:  # Only check on first page
                     if not self._is_logged_in(data):
                         raise ValueError(
-                            "YouTube cookies expired or invalid. "
-                            "Please re-import cookies from your browser."
+                            "Your YouTube login has expired or was not accepted. "
+                            "Log in to YouTube again under Preferences > Accounts."
                         )
 
                 # Parse channels from response

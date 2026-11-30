@@ -1,14 +1,18 @@
 """Stream monitoring service."""
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
+import tempfile
 import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from ..api.base import BaseApiClient
+from ..api.base import BaseApiClient, describe_error
 from ..api.chaturbate import ChaturbateApiClient
 from ..api.kick import KickApiClient
 from ..api.twitch import TwitchApiClient
@@ -26,6 +30,81 @@ SAVE_DEBOUNCE_DELAY = 2.0
 # scrape failures (HTTP timeouts, parse errors) causing a real live stream to
 # be removed and then re-notified when the next refresh succeeds.
 YOUTUBE_MISS_THRESHOLD = 2
+
+# Consecutive failed polls after which a live channel is shown offline.
+#
+# A poll result that carries an error means "could not ask", not "the stream
+# ended", so the channel keeps the state it had: applying it as offline flipped
+# every live channel of a platform on one blip (resume from suspend, a 5xx),
+# and the next good poll then re-notified and re-auto-launched all of them.
+# But a row cannot claim "live" for ever on no evidence. At the default 60s
+# refresh, 3 holds the state through about two minutes of failures, which
+# covers a resume or a short outage, and shows offline on the third. It is a
+# count of polls rather than a time span, like YOUTUBE_MISS_THRESHOLD.
+FAILED_POLL_OFFLINE_THRESHOLD = 3
+
+# The longest one platform's status lookup may take before it is abandoned for
+# this refresh and its channels are treated as a failed poll. A refresh is only
+# finished when every platform has answered, so without a limit one hung
+# platform kept all of them from being refreshed again (the Chaturbate fallback
+# once took four minutes; hung Kick connections could take over twenty).
+#
+# It is a backstop against hangs, not a performance target, so it is generous:
+# abandoning a platform that is merely slow would lose its statuses every time.
+# The allowance grows with the channel count for the same reason. A large
+# YouTube list legitimately takes a minute or more.
+PLATFORM_REFRESH_TIMEOUT = 120.0
+PLATFORM_REFRESH_TIMEOUT_PER_CHANNEL = 0.5
+
+
+def platform_deadline(channel_count: int) -> float:
+    """Seconds one platform may spend on a refresh of this many channels."""
+    return max(PLATFORM_REFRESH_TIMEOUT, PLATFORM_REFRESH_TIMEOUT_PER_CHANNEL * channel_count)
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    """Write JSON so a crash leaves the old file or the new one, never part of one.
+
+    Opening the real file for writing truncates it first, so a crash, a power
+    cut or a full disk part-way through left it empty or cut short.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _keep_unreadable_copy(path: Path) -> Path | None:
+    """Copy a file that could not be read in full to "<name>.corrupt-<time>".
+
+    Returns the copy, or None if none could be made. A file that already has
+    an identical copy is not copied again, so a file that stays broken does
+    not gain one more copy on every launch.
+    """
+    try:
+        content = path.read_bytes()
+        for existing in path.parent.glob(f"{path.name}.corrupt-*"):
+            if existing.read_bytes() == content:
+                return existing
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+        suffix = 1
+        while backup.exists():
+            suffix += 1
+            backup = path.with_name(f"{path.name}.corrupt-{stamp}-{suffix}")
+        backup.write_bytes(content)
+        return backup
+    except OSError as e:
+        logger.error(f"Could not keep a copy of {path}: {e}")
+        return None
 
 
 class StreamMonitor:
@@ -59,6 +138,16 @@ class StreamMonitor:
         # absorbs transient YouTube scrape failures.
         self._youtube_miss_counts: dict[str, int] = {}
 
+        # Consecutive failed polls per channel (keyed by unique_key); see
+        # FAILED_POLL_OFFLINE_THRESHOLD.
+        self._failed_polls: dict[str, int] = {}
+
+        # Streams that were shown offline only because polls kept failing:
+        # stream_key -> (channel unique_key, start time of that broadcast).
+        # If the same broadcast is still running when polls work again, it
+        # never went offline, so it must not notify or auto-launch again.
+        self._lost_broadcasts: dict[str, tuple[str, datetime | None]] = {}
+
         # Debounced save mechanism
         self._save_timer: threading.Timer | None = None
         self._save_lock = threading.Lock()
@@ -66,6 +155,15 @@ class StreamMonitor:
 
         # Lock for protecting channel/livestream state from concurrent access
         self._state_lock = threading.RLock()
+
+        # Serializes writes of channels.json and trash.json. Saves come from
+        # worker threads, the debounce timer thread and the GUI thread.
+        self._file_lock = threading.Lock()
+
+        # Set when channels.json could be neither read nor copied aside.
+        # Saving would then replace the only copy of the user's channel list
+        # with whatever little was loaded, so saves are refused instead.
+        self._channels_file_blocked = False
 
         # Initialize API clients
         self._init_clients()
@@ -93,13 +191,29 @@ class StreamMonitor:
     def livestreams(self) -> list[Livestream]:
         """Get all livestreams (live and offline) (thread-safe snapshot)."""
         with self._state_lock:
-            return list(self._livestreams.values())
+            return self._listed_livestreams()
 
     @property
     def live_streams(self) -> list[Livestream]:
         """Get only live streams (thread-safe snapshot)."""
         with self._state_lock:
-            return [s for s in self._livestreams.values() if s.live]
+            return [s for s in self._listed_livestreams() if s.live]
+
+    def _listed_livestreams(self) -> list[Livestream]:
+        """One entry per stream, without a channel's placeholder while it is live.
+
+        A live YouTube stream is stored under "youtube:<id>:<video_id>", next to
+        the channel's own "youtube:<id>" entry, which stays behind to hold the
+        row while the channel is offline. That entry is not refreshed while a
+        video is live, so listing both showed the channel twice: once live and
+        once as a stale offline row. Caller must hold the state lock.
+        """
+        channels_with_streams = {
+            ls.channel.unique_key
+            for key, ls in self._livestreams.items()
+            if key != ls.channel.unique_key
+        }
+        return [ls for key, ls in self._livestreams.items() if key not in channels_with_streams]
 
     def get_client(self, platform: StreamPlatform) -> BaseApiClient:
         """Get the API client for a platform."""
@@ -185,46 +299,92 @@ class StreamMonitor:
                 by_platform[channel.platform] = []
             by_platform[channel.platform].append(channel)
 
-        # Query each platform concurrently
-        tasks = []
-        for platform, channels in by_platform.items():
-            client = self._clients[platform]
-            tasks.append(self._query_platform(client, channels))
+        # Query each platform concurrently, and apply each one's results as
+        # soon as it answers. Waiting for all of them made every platform as
+        # slow as the slowest: nothing was published, and no notification
+        # sent, until the last one finished.
+        tasks = [
+            asyncio.ensure_future(self._query_platform_within_deadline(self._clients[p], chans))
+            for p, chans in by_platform.items()
+        ]
+        try:
+            for next_finished in asyncio.as_completed(tasks):
+                try:
+                    results = await next_finished
+                except Exception as e:
+                    logger.error(f"Platform query error: {describe_error(e)}")
+                    continue
+                self._apply_results(results)
+        finally:
+            for task in tasks:
+                task.cancel()
 
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        # Fire refresh complete
+        for callback in self._on_refresh_complete:
+            try:
+                callback(self.livestreams)
+            except Exception as e:
+                logger.error(f"Refresh callback error: {e}")
 
-        # Process results
-        all_livestreams: list[Livestream] = []
-        for result in results:
-            if isinstance(result, BaseException):
-                logger.error(f"Platform query error: {result}")
-                continue
-            all_livestreams.extend(result)
-
-        # Update internal state and fire events
+    def _apply_results(self, results: list[Livestream]) -> None:
+        """Apply one platform's poll results to the shared state and fire events."""
         events_to_fire: list[tuple[str, Livestream]] = []
 
         with self._state_lock:
             # Track which stream_keys we received per channel (for cleanup)
             new_keys_by_channel: dict[str, set[str]] = {}
-            for livestream in all_livestreams:
-                channel_key = livestream.channel.unique_key
-                new_keys_by_channel.setdefault(channel_key, set()).add(livestream.stream_key)
 
-            # Process incoming livestreams
-            for livestream in all_livestreams:
+            for livestream in results:
+                channel_key = livestream.channel.unique_key
                 key = livestream.stream_key
+
+                # Removed while the request was in flight. Applying the result
+                # would bring the row back as a ghost that notifies now and is
+                # never refreshed again.
+                if channel_key not in self._channels:
+                    self._failed_polls.pop(channel_key, None)
+                    continue
+
+                failed = bool(livestream.error_message) and not livestream.live
+                if failed:
+                    failures = self._failed_polls.get(channel_key, 0) + 1
+                    self._failed_polls[channel_key] = failures
+                    if failures < FAILED_POLL_OFFLINE_THRESHOLD and self._hold_live_state(
+                        livestream
+                    ):
+                        continue
+                else:
+                    self._failed_polls.pop(channel_key, None)
+
+                new_keys_by_channel.setdefault(channel_key, set()).add(key)
+
+                # Is this the broadcast that failed polls took offline?
+                resumed = False
+                if not failed and key in self._lost_broadcasts:
+                    _, lost_start = self._lost_broadcasts.pop(key)
+                    # A YouTube key names the video. Elsewhere the start time
+                    # is what tells one broadcast from the next.
+                    resumed = livestream.live and (
+                        key != channel_key
+                        or (lost_start is not None and lost_start == livestream.start_time)
+                    )
+
                 existing = self._livestreams.get(key)
 
                 if existing:
+                    was_live = existing.live
+                    previous_start = existing.start_time
                     went_live = existing.update_from(livestream)
                     if went_live:
-                        events_to_fire.append(("online", existing))
-                    elif not livestream.live and existing.live:
+                        if not resumed:
+                            events_to_fire.append(("online", existing))
+                    elif was_live and not existing.live:
+                        if failed:
+                            self._lost_broadcasts[key] = (channel_key, previous_start)
                         events_to_fire.append(("offline", existing))
                 else:
                     self._livestreams[key] = livestream
-                    if livestream.live:
+                    if livestream.live and not resumed:
                         events_to_fire.append(("online", livestream))
 
             # Cleanup: remove stale YouTube stream_keys that are no longer live
@@ -262,8 +422,32 @@ class StreamMonitor:
             for key in stale_keys:
                 stale_ls = self._livestreams.pop(key)
                 self._youtube_miss_counts.pop(key, None)
+                channel_key = stale_ls.channel.unique_key
                 if stale_ls.live:
+                    if channel_key in self._failed_polls:
+                        self._lost_broadcasts[key] = (channel_key, stale_ls.start_time)
                     events_to_fire.append(("offline", stale_ls))
+
+                # "Last seen" lived only on the entry being dropped. Hand it to
+                # the channel's own entry, which is the one left to show it.
+                last_live = stale_ls.last_live_time
+                if last_live is None and stale_ls.live:
+                    last_live = datetime.now(timezone.utc)
+                if last_live is not None:
+                    channel_entry = self._livestreams.get(channel_key)
+                    if channel_entry is None:
+                        channel_entry = Livestream(channel=stale_ls.channel)
+                        self._livestreams[channel_key] = channel_entry
+                    channel_entry.last_live_time = last_live
+
+            # A channel that answered has nothing left to resume: whatever is
+            # not live in this answer did end.
+            for key, (channel_key, _) in list(self._lost_broadcasts.items()):
+                answered = channel_key in new_keys_by_channel
+                if channel_key not in self._channels or (
+                    answered and channel_key not in self._failed_polls
+                ):
+                    del self._lost_broadcasts[key]
 
         # Fire events outside the lock
         for event_type, livestream in events_to_fire:
@@ -272,34 +456,74 @@ class StreamMonitor:
             else:
                 self._fire_stream_offline(livestream)
 
-        # Fire refresh complete
-        for callback in self._on_refresh_complete:
-            try:
-                callback(self.livestreams)
-            except Exception as e:
-                logger.error(f"Refresh callback error: {e}")
+    def _hold_live_state(self, failed: Livestream) -> bool:
+        """Keep a channel's live entries as they are through a failed poll.
+
+        Records the error on them so it can still be reported. Returns False
+        when the channel has no live entry, in which case there is nothing to
+        protect and the result is applied as usual. Caller must hold the state
+        lock.
+        """
+        channel_key = failed.channel.unique_key
+        if failed.channel.platform == StreamPlatform.YOUTUBE:
+            prefix = channel_key + ":"
+            entries = [
+                ls
+                for key, ls in self._livestreams.items()
+                if key == channel_key or key.startswith(prefix)
+            ]
+        else:
+            entry = self._livestreams.get(channel_key)
+            entries = [entry] if entry else []
+
+        held = False
+        for ls in entries:
+            if ls.live:
+                ls.error_message = failed.error_message
+                held = True
+        return held
+
+    async def _query_platform_within_deadline(
+        self, client: BaseApiClient, channels: list[Channel]
+    ) -> list[Livestream]:
+        """Query a platform, giving up when it overruns its deadline."""
+        deadline = platform_deadline(len(channels))
+        try:
+            return await asyncio.wait_for(self._query_platform(client, channels), deadline)
+        except asyncio.TimeoutError:
+            logger.warning(f"{client.name} did not answer within {deadline:.0f}s, skipping it")
+            return [
+                Livestream(
+                    channel=ch,
+                    live=False,
+                    error_message=f"{client.name} refresh timed out",
+                )
+                for ch in channels
+            ]
 
     async def _query_platform(
         self, client: BaseApiClient, channels: list[Channel]
     ) -> list[Livestream]:
         """Query a platform for livestream status."""
         try:
-            if not await client.is_authorized():
-                if not await client.authorize():
-                    # Return offline status for all channels
-                    return [
-                        Livestream(
-                            channel=ch,
-                            live=False,
-                            error_message=f"{client.name} not authorized",
-                        )
-                        for ch in channels
-                    ]
+            if not await client.ready_for_status():
+                # Return offline status for all channels
+                return [
+                    Livestream(
+                        channel=ch,
+                        live=False,
+                        error_message=f"{client.name} not authorized",
+                    )
+                    for ch in channels
+                ]
 
             return await client.get_livestreams(channels)
         except Exception as e:
-            logger.error(f"Error querying {client.name}: {e}")
-            return [Livestream(channel=ch, live=False, error_message=str(e)) for ch in channels]
+            logger.error(f"Error querying {client.name}: {describe_error(e)}")
+            return [
+                Livestream(channel=ch, live=False, error_message=describe_error(e))
+                for ch in channels
+            ]
 
     def _fire_stream_online(self, livestream: Livestream) -> None:
         """Fire stream online callbacks."""
@@ -424,15 +648,16 @@ class StreamMonitor:
             return key in self._channels
 
     def reset_all_sessions(self) -> None:
-        """Reset all API client sessions.
+        """Forget the calling thread's API client sessions.
 
-        Call before running async operations in a new event loop.
+        Call before running async operations in a new event loop. Sessions in
+        use by other worker threads are not touched.
         """
         for client in self._clients.values():
             client.reset_session()
 
     async def close_all_sessions(self) -> None:
-        """Close all API client sessions."""
+        """Close the API client sessions that belong to the running event loop."""
         for client in self._clients.values():
             await client.close()
 
@@ -529,14 +754,21 @@ class StreamMonitor:
                 data.append(ch_data)
         return data
 
+    def _write_channels(self) -> None:
+        """Write channels.json. Raises if it cannot, or must not, be written."""
+        # Serialize inside the lock: whichever save runs last then also holds
+        # the newest state, so an older snapshot cannot land on top of it.
+        with self._file_lock:
+            if self._channels_file_blocked:
+                raise OSError(
+                    "channels.json could not be read or copied aside, so it is not being saved over"
+                )
+            _write_json_atomic(get_data_dir() / "channels.json", self._serialize_channels())
+
     def _save_channels_sync(self) -> None:
         """Save channels to disk synchronously."""
-        path = get_data_dir() / "channels.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self._serialize_channels(), f, indent=2)
+            self._write_channels()
         except Exception as e:
             logger.error(f"Error saving channels: {e}")
 
@@ -565,59 +797,114 @@ class StreamMonitor:
         if not path.exists():
             return
 
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-
-            for ch_data in data:
-                try:
-                    platform = StreamPlatform(ch_data["platform"])
-                except ValueError:
-                    logger.warning(
-                        "Skipping channel with unknown platform: %s",
-                        ch_data.get("platform"),
-                    )
-                    continue
-                channel = Channel(
-                    channel_id=ch_data["channel_id"],
-                    platform=platform,
-                    display_name=ch_data.get("display_name"),
-                    imported_by=ch_data.get("imported_by"),
-                    dont_notify=ch_data.get("dont_notify", False),
-                    favorite=ch_data.get("favorite", False),
-                    auto_launch=ch_data.get("auto_launch", False),
-                )
-
-                if "added_at" in ch_data:
-                    try:
-                        channel.added_at = datetime.fromisoformat(ch_data["added_at"])
-                    except ValueError:
-                        pass
-
-                self._channels[channel.unique_key] = channel
-                livestream = Livestream(channel=channel)
-                # Restore last_live_time if saved
-                if "last_live_time" in ch_data:
-                    try:
-                        livestream.last_live_time = datetime.fromisoformat(
-                            ch_data["last_live_time"]
-                        )
-                    except ValueError:
-                        pass
-                self._livestreams[channel.unique_key] = livestream
-
-        except (json.JSONDecodeError, KeyError, TypeError) as e:
-            logger.error(f"Error loading channels: {e}")
-
+        self._read_channels_file(path)
         self._load_trash()
+
+    def _read_channels_file(self, path: Path) -> None:
+        """Load every readable entry of channels.json.
+
+        Whatever cannot be read is never silently lost: the next save writes
+        only what was loaded, so the file as found is copied aside first.
+        """
+        try:
+            raw = path.read_bytes()
+        except OSError as e:
+            logger.error(f"Error loading channels: {e}")
+            # Unreadable means it cannot be copied either. Leave it alone.
+            self._channels_file_blocked = True
+            return
+
+        if not raw.strip():
+            return  # Empty file: nothing to load and nothing to lose
+
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, list):
+                raise ValueError("expected a list of channels")
+        except ValueError as e:  # Includes JSONDecodeError and UnicodeDecodeError
+            logger.error(f"Error loading channels: {e}")
+            self._preserve_channels_file(path)
+            return
+
+        skipped = 0
+        for ch_data in data:
+            # One entry at a time: a single bad entry used to abort the loop
+            # and drop every channel after it.
+            try:
+                loaded = self._parse_channel_entry(ch_data)
+            except (KeyError, TypeError, ValueError, AttributeError) as e:
+                logger.warning("Skipping unreadable channel entry %.200r: %r", ch_data, e)
+                skipped += 1
+                continue
+            if loaded is None:
+                continue
+            channel, livestream = loaded
+            self._channels[channel.unique_key] = channel
+            self._livestreams[channel.unique_key] = livestream
+
+        if skipped:
+            self._preserve_channels_file(path)
+
+    def _preserve_channels_file(self, path: Path) -> None:
+        """Keep a copy of a channels.json that could not be read in full."""
+        backup = _keep_unreadable_copy(path)
+        if backup is None:
+            self._channels_file_blocked = True
+            logger.error(
+                "channels.json could not be read in full or copied aside. Channel "
+                "changes will not be saved this session, so the file is left as it is."
+            )
+        else:
+            logger.error(f"channels.json could not be read in full; a copy was kept at {backup}")
+
+    @staticmethod
+    def _parse_channel_entry(ch_data: Any) -> tuple[Channel, Livestream] | None:
+        """Build a channel from one channels.json entry.
+
+        Returns None for an entry to skip quietly (unknown platform) and
+        raises for one that is malformed.
+        """
+        if not isinstance(ch_data, dict):
+            raise TypeError("entry is not an object")
+        try:
+            platform = StreamPlatform(ch_data["platform"])
+        except ValueError:
+            logger.warning(
+                "Skipping channel with unknown platform: %s",
+                ch_data.get("platform"),
+            )
+            return None
+        channel_id = ch_data["channel_id"]
+        if not isinstance(channel_id, str) or not channel_id:
+            raise ValueError("channel_id is not a name")
+        channel = Channel(
+            channel_id=channel_id,
+            platform=platform,
+            display_name=ch_data.get("display_name"),
+            imported_by=ch_data.get("imported_by"),
+            dont_notify=ch_data.get("dont_notify", False),
+            favorite=ch_data.get("favorite", False),
+            auto_launch=ch_data.get("auto_launch", False),
+        )
+
+        if "added_at" in ch_data:
+            try:
+                channel.added_at = datetime.fromisoformat(ch_data["added_at"])
+            except (ValueError, TypeError):
+                pass
+
+        livestream = Livestream(channel=channel)
+        # Restore last_live_time if saved
+        if "last_live_time" in ch_data:
+            try:
+                livestream.last_live_time = datetime.fromisoformat(ch_data["last_live_time"])
+            except (ValueError, TypeError):
+                pass
+        return channel, livestream
 
     async def _save_channels(self) -> None:
         """Save channels to disk."""
-        path = get_data_dir() / "channels.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(self._serialize_channels(), f, indent=2)
+        self._write_channels()
 
     # --- Trash bin management ---
 
@@ -627,19 +914,19 @@ class StreamMonitor:
         if not path.exists():
             return
         try:
-            with open(path, encoding="utf-8") as f:
-                self._trash = json.load(f)
-        except (json.JSONDecodeError, TypeError) as e:
+            data = json.loads(path.read_bytes().decode("utf-8"))
+            if not isinstance(data, list):
+                raise ValueError("expected a list of trashed channels")
+            self._trash = [entry for entry in data if isinstance(entry, dict)]
+        except (ValueError, OSError) as e:  # ValueError covers bad JSON and bad UTF-8
             logger.error(f"Error loading trash: {e}")
             self._trash = []
 
     def _save_trash(self) -> None:
         """Save trash to disk."""
-        path = get_data_dir() / "trash.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self._trash, f, indent=2)
+            with self._file_lock:
+                _write_json_atomic(get_data_dir() / "trash.json", self._trash)
         except Exception as e:
             logger.error(f"Error saving trash: {e}")
 
@@ -662,6 +949,9 @@ class StreamMonitor:
                             "display_name": ch.display_name,
                             "favorite": ch.favorite,
                             "dont_notify": ch.dont_notify,
+                            "auto_launch": ch.auto_launch,
+                            "imported_by": ch.imported_by,
+                            "added_at": ch.added_at.isoformat(),
                             "trashed_at": datetime.now(timezone.utc).isoformat(),
                         }
                     )
@@ -683,7 +973,15 @@ class StreamMonitor:
                     display_name=entry.get("display_name"),
                     favorite=entry.get("favorite", False),
                     dont_notify=entry.get("dont_notify", False),
+                    auto_launch=entry.get("auto_launch", False),
+                    imported_by=entry.get("imported_by"),
                 )
+                # Entries trashed by older versions have no added_at; those
+                # keep the default, the time of the restore.
+                try:
+                    channel.added_at = datetime.fromisoformat(entry["added_at"])
+                except (KeyError, ValueError, TypeError):
+                    pass
                 if channel.unique_key not in self._channels:
                     self._channels[channel.unique_key] = channel
                     self._livestreams[channel.unique_key] = Livestream(channel=channel)

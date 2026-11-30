@@ -89,6 +89,15 @@ class PreferencesDialog(QDialog):
 
         return widget
 
+    def done(self, result: int) -> None:
+        """Close, unless the theme editor has unsaved edits the user wants to keep working on.
+
+        Close, Escape and the window's close button all end up here.
+        """
+        if not self._theme_editor.resolve_unsaved_changes():
+            return
+        super().done(result)
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         """Save dialog size on close."""
         self.app.settings._prefs_width = self.width()  # type: ignore[attr-defined]

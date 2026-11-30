@@ -4,13 +4,20 @@ import json
 import re
 
 from livestream_list.gui.kwin_placement import (
-    Rect,
+    SCRIPT_FILENAME,
+    SCRIPT_NAME,
+    KWinPlacement,
     PlacementRegistry,
+    Rect,
     build_config,
     build_script,
     expected_captions,
     is_titlebar_reachable,
     resolve_placement,
+    script_filename_for,
+    script_name_for,
+    service_name_for,
+    stale_script_tokens,
 )
 
 
@@ -311,3 +318,75 @@ def test_position_is_none_before_kwin_has_reported():
     reg = _registry()
     reg.register("main", _APP, None, _SCREENS)
     assert reg.position("main") is None
+
+
+# --- one script per instance -------------------------------------------------
+#
+# All instances used to load their script under one shared name and file. With
+# --allow-multiple, a second instance replaced the first one's script: the
+# first stopped hearing where its windows were and saved a stale position.
+
+_MINE = "aaaaaaaaaaaa"
+_LIVE = "bbbbbbbbbbbb"
+_DEAD = "cccccccccccc"
+
+
+def test_each_instance_has_its_own_script_name_file_and_service():
+    assert script_name_for(_MINE) != script_name_for(_LIVE)
+    assert script_filename_for(_MINE) != script_filename_for(_LIVE)
+    assert service_name_for(_MINE) != service_name_for(_LIVE)
+    assert script_name_for(_MINE).startswith(SCRIPT_NAME)
+
+
+def test_two_placements_do_not_share_a_script(tmp_path):
+    first = KWinPlacement(tmp_path, _APP, "app.id")
+    second = KWinPlacement(tmp_path, _APP, "app.id")
+
+    assert first._script_name != second._script_name
+    assert first._script_path != second._script_path
+    assert first._service_name != second._service_name
+
+
+def test_scripts_of_dead_instances_are_stale():
+    names = [
+        script_filename_for(_MINE),
+        script_filename_for(_LIVE),
+        script_filename_for(_DEAD),
+    ]
+    assert stale_script_tokens(names, _MINE, lambda token: token == _LIVE) == [_DEAD]
+
+
+def test_other_files_in_the_config_dir_are_never_treated_as_scripts():
+    names = [
+        "settings.json",
+        SCRIPT_FILENAME,
+        "kwin-placement-.js",
+        "kwin-placement-../../x.js",
+        "kwin-placement-ZZZZZZZZZZZZ.js",
+        f"kwin-placement-{_DEAD}.js.bak",
+    ]
+    assert stale_script_tokens(names, _MINE, lambda token: False) == []
+
+
+def test_startup_unloads_what_a_crashed_instance_left_and_spares_live_ones(tmp_path):
+    # A script left loaded still carries its saved placements, and would move
+    # the next launch's windows to wherever the crashed instance last asked.
+    placement = KWinPlacement(tmp_path, _APP, "app.id")
+    live = tmp_path / script_filename_for(_LIVE)
+    dead = tmp_path / script_filename_for(_DEAD)
+    legacy = tmp_path / SCRIPT_FILENAME
+    unrelated = tmp_path / "settings.json"
+    for path in (live, dead, legacy, unrelated):
+        path.write_text("x")
+    calls = []
+    placement._call_kwin = lambda method, *args: calls.append((method, *args))
+    placement._is_instance_running = lambda token: token == _LIVE
+
+    placement._remove_stale_scripts()
+
+    assert calls == [
+        ("unloadScript", SCRIPT_NAME),
+        ("unloadScript", script_name_for(_DEAD)),
+    ]
+    assert live.exists() and unrelated.exists()
+    assert not dead.exists() and not legacy.exists()

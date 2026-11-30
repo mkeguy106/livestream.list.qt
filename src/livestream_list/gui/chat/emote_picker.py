@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from ...chat.emotes.cache import DOWNLOAD_PRIORITY_HIGH, DOWNLOAD_PRIORITY_LOW, EmoteCache
 from ...chat.models import ChatEmote
+from ..safe_text import plain_tooltip
 from ..theme import get_theme
 
 logger = logging.getLogger(__name__)
@@ -194,11 +195,22 @@ class EmotePickerWidget(QWidget):
         locked_emote_names: set[str] | None = None,
     ) -> None:
         """Set the available emotes, organized by provider."""
-        if self._emotes is emotes_by_provider:
+        channel_emote_names = channel_emote_names or set()
+        locked_emote_names = locked_emote_names or set()
+        # Compare contents, not identity: ChatWidget builds a new dict on every
+        # emote image load and tab switch, so an identity check never matched
+        # and every open rebuilt (and re-created ~2,000 buttons) for nothing.
+        if (
+            self._emotes == emotes_by_provider
+            and self._channel_emote_names == channel_emote_names
+            and self._locked_emote_names == locked_emote_names
+        ):
             return
         self._emotes = emotes_by_provider
-        self._channel_emote_names = channel_emote_names or set()
-        self._locked_emote_names = locked_emote_names or set()
+        # Copies, so a caller that reuses its sets cannot make a later change
+        # compare equal to what is already shown.
+        self._channel_emote_names = set(channel_emote_names)
+        self._locked_emote_names = set(locked_emote_names)
         # Don't rebuild while visible — just refresh icons to avoid
         # destroying buttons mid-iteration (causes SIGSEGV)
         if self.isVisible():
@@ -272,7 +284,13 @@ class EmotePickerWidget(QWidget):
             except Exception:
                 pass
             self._gif_connected = False
+        # QTabWidget.clear() only detaches the pages; they stay alive as hidden
+        # children of the stack, buttons and all. Delete them explicitly.
+        old_pages = [self._tabs.widget(i) for i in range(self._tabs.count())]
         self._tabs.clear()
+        for page in old_pages:
+            if page is not None:
+                page.deleteLater()
         self._all_buttons.clear()
         self._animated_buttons.clear()
         self._build_timer.stop()
@@ -370,14 +388,16 @@ class EmotePickerWidget(QWidget):
         btn.setFixedSize(EMOTE_BUTTON_SIZE, EMOTE_BUTTON_SIZE)
         btn.setStyleSheet(self._btn_style)
 
+        # Kick emote names are parsed straight out of chat text, so a stranger
+        # chooses them: never hand one to a tooltip as markup.
         if locked:
-            btn.setToolTip(f"{emote.name}\nSubscribe to use")
+            btn.setToolTip(plain_tooltip(f"{emote.name}\nSubscribe to use"))
             btn.setEnabled(False)
             opacity = QGraphicsOpacityEffect(btn)
             opacity.setOpacity(0.35)
             btn.setGraphicsEffect(opacity)
         else:
-            btn.setToolTip(emote.name)
+            btn.setToolTip(plain_tooltip(emote.name))
 
         pixmap = self._get_emote_pixmap(emote, scale)
         if pixmap:

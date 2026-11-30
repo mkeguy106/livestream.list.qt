@@ -3,10 +3,13 @@
 import asyncio
 import inspect
 import logging
+import threading
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from datetime import datetime, timezone
-from typing import Any
+from enum import Enum, auto
+from typing import Any, TypeVar
 
 from PySide6.QtCore import QObject, QThread, Signal
 
@@ -16,6 +19,8 @@ from .emotes.provider import BTTVProvider, FFZProvider, SevenTVProvider, TwitchP
 from .models import ChatEmote, ChatMessage, ChatUser, HypeTrainEvent
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 def _cancel_remaining_tasks(loop: asyncio.AbstractEventLoop) -> None:
@@ -37,10 +42,54 @@ def _cancel_remaining_tasks(loop: asyncio.AbstractEventLoop) -> None:
         pass
 
 
-class AsyncTaskWorker(QThread):
+class _CoroutineThread(QThread):
+    """QThread that runs one coroutine on its own event loop and can be told to drop it.
+
+    Destroying a QThread that is still running aborts the process, so whoever
+    owns one of these has to be able to end it at quit without waiting out a
+    slow network request. stop() cancels the coroutine wherever it is waiting.
+    """
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._main_task: asyncio.Task[Any] | None = None
+        self._stop_requested = False
+
+    def _run_coroutine(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        """Run ``coro`` to completion; raises CancelledError if stop() was called."""
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            task = loop.create_task(coro)
+            self._loop, self._main_task = loop, task
+            # stop() sets the flag before it looks for the task, and the task is
+            # published before the flag is read here, so one side always sees
+            # the other however the two threads interleave.
+            if self._stop_requested:
+                task.cancel()
+            return loop.run_until_complete(task)
+        finally:
+            self._main_task = None
+            self._loop = None
+            loop.close()
+
+    def stop(self) -> None:
+        """Abandon the work in progress (thread-safe). Does not wait for the thread."""
+        self._stop_requested = True
+        loop, task = self._loop, self._main_task
+        if loop is not None and task is not None:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass  # loop already closed: the thread is finishing on its own
+
+
+class AsyncTaskWorker(_CoroutineThread):
     """One-shot worker that runs a sync or async callable in a background thread.
 
     The callable should take no arguments — use a closure to capture context.
+    An async callable is cancelled by stop(); a sync one runs to its end.
     """
 
     result_ready = Signal(object)
@@ -60,15 +109,12 @@ class AsyncTaskWorker(QThread):
     def run(self) -> None:
         try:
             if inspect.iscoroutinefunction(self._task):
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    result = loop.run_until_complete(self._task())
-                finally:
-                    loop.close()
+                result = self._run_coroutine(self._task())
             else:
                 result = self._task()
             self.result_ready.emit(result)
+        except asyncio.CancelledError:
+            pass  # stop() was called: nobody is waiting for the result
         except Exception as e:
             logger.log(self._error_log_level, f"AsyncTaskWorker error: {e}", exc_info=True)
             self.error_occurred.emit(str(e))
@@ -163,12 +209,14 @@ class ChatConnectionWorker(QThread):
     """Worker thread that runs a chat connection's async event loop.
 
     Wraps connect_to_channel in a reconnect loop using the base connection's
-    backoff infrastructure. After an unintentional disconnect the worker will
-    retry up to ``_max_reconnect_attempts`` times with exponential backoff.
+    backoff infrastructure. After an unintentional disconnect the worker keeps
+    retrying with exponential backoff, capped at ``MAX_RECONNECT_DELAY``. It
+    only gives up if the connection sets a ``_max_reconnect_attempts`` limit
+    (consecutive attempts that never connected) or rules out reconnecting.
     """
 
     reconnecting = Signal(float)  # delay in seconds before next attempt
-    reconnect_failed = Signal()  # exhausted all attempts
+    reconnect_failed = Signal()  # gave up: no further attempts will be made
 
     def __init__(
         self,
@@ -203,9 +251,13 @@ class ChatConnectionWorker(QThread):
     async def _run_with_reconnect(self) -> None:
         """Connect, and reconnect on unintentional disconnects."""
         self._wake_event = asyncio.Event()
+        # Disconnects in a row without a working connection in between. Reaching
+        # "connected" starts the count over: a long-lived tab drops and recovers
+        # many times, and a lifetime budget killed it on the tenth drop.
         attempts = 0
 
         while not self._should_stop:
+            self.connection._was_connected = False
             try:
                 await self.connection.connect_to_channel(self.channel_id, **self.kwargs)
             except Exception as e:
@@ -214,9 +266,17 @@ class ChatConnectionWorker(QThread):
                     self.connection._emit_error(str(e))
 
             # After connect_to_channel returns, decide whether to reconnect
-            if self._should_stop or not self.connection._should_reconnect:
+            if self._should_stop:
+                break
+            if not self.connection._should_reconnect:
+                # The connection ruled out retrying (e.g. Twitch refused even an
+                # anonymous login). Say so rather than leave "Reconnecting…" up.
+                logger.warning("Chat connection will not be retried")
+                self.reconnect_failed.emit()
                 break
 
+            if self.connection._was_connected:
+                attempts = 0
             attempts += 1
             max_attempts = self.connection._max_reconnect_attempts
             if max_attempts and attempts >= max_attempts:
@@ -257,7 +317,7 @@ class ChatConnectionWorker(QThread):
             self._loop.call_soon_threadsafe(self._loop.stop)
 
 
-class EmoteFetchWorker(QThread):
+class EmoteFetchWorker(_CoroutineThread):
     """Worker thread that fetches channel emotes and badge data from providers."""
 
     emotes_fetched = Signal(str, list)  # channel_key, list[ChatEmote]
@@ -287,28 +347,29 @@ class EmoteFetchWorker(QThread):
 
     def run(self) -> None:
         """Fetch channel emotes and badges."""
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         try:
-            resolved_id = self.channel_id
-            if self.platform == "twitch":
-                numeric_id = loop.run_until_complete(self._resolve_twitch_user_id())
-                if numeric_id:
-                    resolved_id = numeric_id
-
-            if self.fetch_emotes:
-                emotes = loop.run_until_complete(self._fetch_channel_emotes(resolved_id))
-                self.emotes_fetched.emit(self.channel_key, emotes)
-
-            if self.fetch_badges and self.platform == "twitch":
-                self._resolved_broadcaster_id = resolved_id
-                badge_map = loop.run_until_complete(self._fetch_twitch_badges())
-                if badge_map:
-                    self.badges_fetched.emit(self.channel_key, badge_map)
+            self._run_coroutine(self._fetch_all())
+        except asyncio.CancelledError:
+            pass  # stop() was called (chat closed or app quitting)
         except Exception as e:
             logger.error(f"Emote/badge fetch error: {e}")
-        finally:
-            loop.close()
+
+    async def _fetch_all(self) -> None:
+        resolved_id = self.channel_id
+        if self.platform == "twitch":
+            numeric_id = await self._resolve_twitch_user_id()
+            if numeric_id:
+                resolved_id = numeric_id
+
+        if self.fetch_emotes:
+            emotes = await self._fetch_channel_emotes(resolved_id)
+            self.emotes_fetched.emit(self.channel_key, emotes)
+
+        if self.fetch_badges and self.platform == "twitch":
+            self._resolved_broadcaster_id = resolved_id
+            badge_map = await self._fetch_twitch_badges()
+            if badge_map:
+                self.badges_fetched.emit(self.channel_key, badge_map)
 
     async def _resolve_twitch_user_id(self) -> str | None:
         """Resolve a Twitch login name to numeric user ID.
@@ -525,6 +586,21 @@ class EmoteFetchWorker(QThread):
 
 
 EVENTSUB_WS_URL = "wss://eventsub.wss.twitch.tv/ws"
+# Pause before reconnecting an EventSub session, doubling up to the maximum
+EVENTSUB_RETRY_DELAY = 5.0  # seconds
+EVENTSUB_MAX_RETRY_DELAY = 300.0  # seconds
+
+
+class _SessionEnd(Enum):
+    """Why an EventSub session ended, which decides what happens next."""
+
+    RETRY = auto()  # failed or dropped: reconnect after a backoff
+    RECONNECT = auto()  # Twitch asked us to reconnect: do it right away
+    GIVE_UP = auto()  # Twitch refused the token or the subscription: retrying cannot help
+
+
+class _TokenRejectedError(Exception):
+    """Twitch answered 401: the token is invalid, as opposed to unreachable."""
 
 
 class WhisperEventSubWorker(QThread):
@@ -567,22 +643,57 @@ class WhisperEventSubWorker(QThread):
         import aiohttp
 
         # Resolve our own user ID first
-        user_id = await self._get_user_id()
+        user_id = await self._resolve_user_id()
         if not user_id:
-            logger.warning("WhisperEventSub: could not resolve user ID, aborting")
             return
 
+        delay = EVENTSUB_RETRY_DELAY
         async with aiohttp.ClientSession() as session:
             while not self._should_stop:
+                self._subscribed = False
                 try:
-                    await self._connect_and_listen(session, user_id)
+                    outcome = await self._connect_and_listen(session, user_id)
                 except Exception as e:
                     if self._should_stop:
                         return
-                    logger.warning(f"WhisperEventSub connection error: {e}, reconnecting in 5s")
-                    await asyncio.sleep(5)
+                    logger.warning(f"WhisperEventSub connection error: {e}")
+                    outcome = _SessionEnd.RETRY
 
-    async def _connect_and_listen(self, session: Any, user_id: str) -> None:
+                if self._should_stop or outcome is _SessionEnd.GIVE_UP:
+                    return
+                if outcome is _SessionEnd.RECONNECT:
+                    delay = EVENTSUB_RETRY_DELAY
+                    continue
+                # Every other way out waits before reconnecting. Only an exception
+                # used to, so a rejected subscription or a revocation reconnected
+                # (and re-POSTed the subscription) in a tight loop.
+                if self._subscribed:
+                    delay = EVENTSUB_RETRY_DELAY  # the session worked: start the backoff over
+                logger.info(f"WhisperEventSub: reconnecting in {delay:.0f}s")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, EVENTSUB_MAX_RETRY_DELAY)
+
+    async def _resolve_user_id(self) -> str | None:
+        """Resolve our user ID, retrying while Twitch cannot be reached.
+
+        The app may start before the network is up (autostart). Giving up on the
+        first failure left whispers off for the whole session.
+        """
+        delay = EVENTSUB_RETRY_DELAY
+        while not self._should_stop:
+            try:
+                user_id = await self._get_user_id()
+            except _TokenRejectedError:
+                logger.warning("WhisperEventSub: Twitch rejected the token, not listening")
+                return None
+            if user_id:
+                return user_id
+            logger.warning(f"WhisperEventSub: could not resolve user ID, retrying in {delay:.0f}s")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, EVENTSUB_MAX_RETRY_DELAY)
+        return None
+
+    async def _connect_and_listen(self, session: Any, user_id: str) -> _SessionEnd:
         import aiohttp
 
         async with session.ws_connect(
@@ -592,16 +703,22 @@ class WhisperEventSubWorker(QThread):
             welcome = await asyncio.wait_for(ws.receive_json(), timeout=15)
             if welcome.get("metadata", {}).get("message_type") != "session_welcome":
                 logger.warning(f"WhisperEventSub: unexpected first message: {welcome}")
-                return
+                return _SessionEnd.RETRY
 
             session_id = welcome["payload"]["session"]["id"]
             keepalive_timeout = welcome["payload"]["session"].get("keepalive_timeout_seconds", 30)
             logger.info(f"WhisperEventSub connected, session={session_id}")
 
             # Subscribe to user.whisper.message
-            ok = await self._subscribe(session, session_id, user_id)
-            if not ok:
-                return
+            status = await self._subscribe(session, session_id, user_id)
+            if status in (401, 403):
+                # Invalid token or missing whisper scope. Only a new login fixes
+                # that, and logging in starts a fresh worker.
+                logger.warning("WhisperEventSub: not authorized for whispers, not listening")
+                return _SessionEnd.GIVE_UP
+            if status not in (200, 202):
+                return _SessionEnd.RETRY
+            self._subscribed = True
 
             # Listen for events
             while not self._should_stop:
@@ -609,7 +726,7 @@ class WhisperEventSubWorker(QThread):
                     msg = await asyncio.wait_for(ws.receive(), timeout=keepalive_timeout + 10)
                 except asyncio.TimeoutError:
                     logger.warning("WhisperEventSub: keepalive timeout, reconnecting")
-                    return
+                    return _SessionEnd.RETRY
 
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     import json
@@ -624,22 +741,26 @@ class WhisperEventSubWorker(QThread):
                     elif msg_type == "session_reconnect":
                         # Server wants us to reconnect to a new URL
                         logger.info("WhisperEventSub: reconnect requested")
-                        return
+                        return _SessionEnd.RECONNECT
                     elif msg_type == "revocation":
+                        # authorization_revoked, user_removed or version_removed:
+                        # the same subscription would be refused again
                         reason = (
                             data.get("payload", {}).get("subscription", {}).get("status", "unknown")
                         )
                         logger.warning(f"WhisperEventSub: subscription revoked: {reason}")
-                        return
+                        return _SessionEnd.GIVE_UP
 
                 elif msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.ERROR,
                 ):
-                    return
+                    return _SessionEnd.RETRY
 
-    async def _subscribe(self, session: Any, session_id: str, user_id: str) -> bool:
-        """Subscribe to user.whisper.message via Helix API."""
+        return _SessionEnd.RETRY
+
+    async def _subscribe(self, session: Any, session_id: str, user_id: str) -> int:
+        """Subscribe to user.whisper.message via Helix API; returns the HTTP status."""
         import aiohttp
 
         headers = {
@@ -659,12 +780,13 @@ class WhisperEventSubWorker(QThread):
             headers=headers,
             timeout=aiohttp.ClientTimeout(total=10),
         ) as resp:
-            if resp.status in (200, 202):
+            status = int(resp.status)
+            if status in (200, 202):
                 logger.info("WhisperEventSub: subscribed to user.whisper.message")
-                return True
+                return status
             body = await resp.text()
-            logger.error(f"WhisperEventSub: subscribe failed (HTTP {resp.status}): {body}")
-            return False
+            logger.error(f"WhisperEventSub: subscribe failed (HTTP {status}): {body}")
+            return status
 
     def _handle_notification(self, data: dict[str, Any]) -> None:
         """Parse an EventSub whisper notification into a ChatMessage."""
@@ -677,8 +799,9 @@ class WhisperEventSubWorker(QThread):
         from_user_login = event.get("from_user_login", "")
         text = whisper.get("text", "")
         whisper_id = event.get("whisper_id", str(uuid.uuid4()))
+        # Whispers are private: log who and how much, never what was said
         logger.info(
-            f"WhisperEventSub: whisper from {from_user_name} ({from_user_id}): {text[:50]!r}"
+            f"WhisperEventSub: whisper {whisper_id} from user {from_user_id} ({len(text)} chars)"
         )
 
         user = ChatUser(
@@ -700,6 +823,11 @@ class WhisperEventSubWorker(QThread):
         self.whisper_received.emit(message)
 
     async def _get_user_id(self) -> str | None:
+        """Return our user ID, or None if Twitch could not be reached.
+
+        Raises:
+            _TokenRejectedError: Twitch answered 401, so retrying cannot help.
+        """
         import aiohttp
 
         try:
@@ -709,6 +837,8 @@ class WhisperEventSubWorker(QThread):
                     headers={"Authorization": f"OAuth {self.oauth_token}"},
                     timeout=aiohttp.ClientTimeout(total=10),
                 ) as resp:
+                    if resp.status == 401:
+                        raise _TokenRejectedError
                     if resp.status == 200:
                         data = await resp.json()
                         user_id: str | None = data.get("user_id")
@@ -723,6 +853,8 @@ class WhisperEventSubWorker(QThread):
                         if display_name and display_name != "?":
                             self.authenticated_as.emit(display_name)
                         return user_id
+        except _TokenRejectedError:
+            raise
         except Exception as e:
             logger.warning(f"WhisperEventSub: failed to get user ID: {e}")
         return None
@@ -751,6 +883,10 @@ class WhisperEventSubWorker(QThread):
         return None
 
 
+# How often the hype train worker looks for queued subscribe/unsubscribe requests
+HYPE_TRAIN_POLL_INTERVAL = 5.0  # seconds
+
+
 class HypeTrainEventSubWorker(QThread):
     """Worker thread that connects to Twitch EventSub WebSocket for hype train events.
 
@@ -767,23 +903,38 @@ class HypeTrainEventSubWorker(QThread):
         self.client_id = client_id
         self._should_stop = False
         self._loop: asyncio.AbstractEventLoop | None = None
-        # channel_key -> broadcaster_id
+        # channel_key -> broadcaster_id. Only touched from the worker thread.
         self._channels: dict[str, str] = {}
-        self._pending_subscribe: list[tuple[str, str]] = []  # (channel_key, broadcaster_id)
-        self._pending_unsubscribe: list[str] = []  # channel_keys
-        import threading
-
+        # Requests from other threads, in the order they were made:
+        # (channel_key, broadcaster_id), or (channel_key, None) to unsubscribe.
+        self._pending: list[tuple[str, str | None]] = []
+        # Guards _pending only, and is never held across an await: the GUI
+        # thread takes it in close_chat() and must not wait on network I/O.
         self._lock = threading.Lock()
 
     def subscribe_channel(self, channel_key: str, broadcaster_id: str) -> None:
         """Thread-safe request to subscribe to hype train events for a channel."""
         with self._lock:
-            self._pending_subscribe.append((channel_key, broadcaster_id))
+            self._pending.append((channel_key, broadcaster_id))
 
     def unsubscribe_channel(self, channel_key: str) -> None:
         """Thread-safe request to unsubscribe from a channel's hype train events."""
         with self._lock:
-            self._pending_unsubscribe.append(channel_key)
+            self._pending.append((channel_key, None))
+
+    def _apply_pending(self) -> dict[str, str]:
+        """Fold queued requests into ``_channels``; returns the channels that were added."""
+        with self._lock:
+            pending, self._pending = self._pending, []
+        added: dict[str, str] = {}
+        for channel_key, broadcaster_id in pending:
+            if broadcaster_id is None:
+                self._channels.pop(channel_key, None)
+                added.pop(channel_key, None)
+            else:
+                self._channels[channel_key] = broadcaster_id
+                added[channel_key] = broadcaster_id
+        return added
 
     def stop(self) -> None:
         self._should_stop = True
@@ -848,38 +999,34 @@ class HypeTrainEventSubWorker(QThread):
             keepalive_timeout = welcome["payload"]["session"].get("keepalive_timeout_seconds", 30)
             logger.info(f"HypeTrainEventSub connected, session={session_id}")
 
-            # Subscribe all currently tracked channels
+            # A new session has no subscriptions: subscribe every tracked channel,
+            # including requests queued before this welcome. (Clearing the queue
+            # here used to throw away the very first subscribe, which the manager
+            # queues right after starting this worker.)
             has_any_sub = False
-            with self._lock:
-                for channel_key, broadcaster_id in self._channels.items():
-                    if await self._subscribe_channel(session, session_id, broadcaster_id):
-                        has_any_sub = True
-                self._pending_subscribe.clear()
-                self._pending_unsubscribe.clear()
+            self._apply_pending()
+            for broadcaster_id in list(self._channels.values()):
+                if await self._subscribe_channel(session, session_id, broadcaster_id):
+                    has_any_sub = True
 
+            last_message = time.monotonic()
             while not self._should_stop:
-                # Process pending subscribe/unsubscribe requests
-                with self._lock:
-                    subs = list(self._pending_subscribe)
-                    self._pending_subscribe.clear()
-                    unsubs = list(self._pending_unsubscribe)
-                    self._pending_unsubscribe.clear()
-
-                for channel_key, broadcaster_id in subs:
-                    self._channels[channel_key] = broadcaster_id
+                # Process subscribe/unsubscribe requests made since the last pass
+                for broadcaster_id in self._apply_pending().values():
                     if await self._subscribe_channel(session, session_id, broadcaster_id):
                         has_any_sub = True
-
-                for channel_key in unsubs:
-                    self._channels.pop(channel_key, None)
 
                 try:
-                    msg = await asyncio.wait_for(
-                        ws.receive(), timeout=min(keepalive_timeout + 10, 5)
-                    )
+                    # Short timeout so queued requests are picked up promptly
+                    msg = await asyncio.wait_for(ws.receive(), timeout=HYPE_TRAIN_POLL_INTERVAL)
                 except asyncio.TimeoutError:
-                    # Check for pending operations on timeout
+                    # Twitch sends a keepalive at least every keepalive_timeout
+                    # seconds, so longer silence means the session is dead.
+                    if time.monotonic() - last_message > keepalive_timeout + 10:
+                        logger.warning("HypeTrainEventSub: keepalive timeout, reconnecting")
+                        return has_any_sub
                     continue
+                last_message = time.monotonic()
 
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     import json

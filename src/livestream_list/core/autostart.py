@@ -1,10 +1,12 @@
 """Autostart management for Livestream List.
 
-Linux: .desktop file in ~/.config/autostart/
+Linux: .desktop file in $XDG_CONFIG_HOME/autostart/ (~/.config/autostart/)
 Windows: Registry key in HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run
 """
 
 import logging
+import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -18,14 +20,64 @@ APP_NAME = "LivestreamListQt"
 
 DESKTOP_FILE_NAME = "app.livestreamlist.LivestreamListQt.desktop"
 
-EXEC_COMMAND = (
-    "flatpak run app.livestreamlist.LivestreamListQt" if IS_FLATPAK else "livestream-list-qt"
-)
+_SCRIPT_NAME = "livestream-list-qt"
 
-DESKTOP_FILE_CONTENT = f"""[Desktop Entry]
+# Characters that force an Exec argument to be quoted (Desktop Entry spec).
+_EXEC_RESERVED = set(" \t\n\"'\\><~|&;$*?#()`")
+
+
+def _launch_command() -> list[str]:
+    """The command that starts this installation of the app at login.
+
+    The session that runs autostart entries has the system PATH, not the
+    shell's, so a bare ``livestream-list-qt`` only works for a system-wide
+    install. From a virtualenv or ``~/.local/bin`` the entry was written and
+    the checkbox showed enabled, but nothing started. Use absolute paths.
+    """
+    if IS_FLATPAK:
+        return ["flatpak", "run", "app.livestreamlist.LivestreamListQt"]
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+
+    candidates = []
+    # How this process was started, if that was the launcher script.
+    argv0 = sys.argv[0] if sys.argv else ""
+    if os.path.basename(argv0).startswith(_SCRIPT_NAME):
+        candidates.append(os.path.abspath(argv0))
+    # The launcher script pip installed beside this interpreter.
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), _SCRIPT_NAME))
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return [candidate]
+    found = shutil.which(_SCRIPT_NAME)
+    if found:
+        return [os.path.abspath(found)]
+    return [os.path.abspath(sys.executable), "-m", "livestream_list.main"]
+
+
+def _quote_exec_arg(arg: str) -> str:
+    """Quote one argument for a desktop entry's Exec key."""
+    # A literal percent sign is written %%; a bare % starts a field code.
+    arg = arg.replace("%", "%%")
+    if not any(ch in _EXEC_RESERVED for ch in arg):
+        return arg
+    for ch in ("\\", '"', "`", "$"):
+        arg = arg.replace(ch, "\\" + ch)
+    return f'"{arg}"'
+
+
+def _exec_line() -> str:
+    """The value of the Exec key."""
+    command = " ".join(_quote_exec_arg(arg) for arg in _launch_command())
+    # Exec is a "string" value, in which a backslash is itself escaped.
+    return command.replace("\\", "\\\\")
+
+
+def _desktop_file_content() -> str:
+    return f"""[Desktop Entry]
 Name=Livestream List Qt
 Comment=Monitor your favorite livestreams (Qt version)
-Exec={EXEC_COMMAND}
+Exec={_exec_line()}
 Icon=app.livestreamlist.LivestreamListQt
 Terminal=false
 Type=Application
@@ -38,6 +90,13 @@ X-GNOME-Autostart-enabled=true
 
 def _get_autostart_dir() -> Path:
     """Get the XDG autostart directory."""
+    # Inside Flatpak XDG_CONFIG_HOME points into the sandbox's own folder,
+    # which the desktop session never reads; the host's ~/.config/autostart
+    # is the one the manifest grants.
+    if not IS_FLATPAK:
+        config_home = os.environ.get("XDG_CONFIG_HOME", "")
+        if os.path.isabs(config_home):
+            return Path(config_home) / "autostart"
     return Path.home() / ".config" / "autostart"
 
 
@@ -92,7 +151,7 @@ def enable_autostart() -> bool:
     try:
         autostart_dir = _get_autostart_dir()
         autostart_dir.mkdir(parents=True, exist_ok=True)
-        _get_autostart_file().write_text(DESKTOP_FILE_CONTENT)
+        _get_autostart_file().write_text(_desktop_file_content(), encoding="utf-8")
         return True
     except OSError:
         return False

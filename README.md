@@ -132,6 +132,8 @@ This is a Qt port of [livestream.list.linux](https://github.com/mkeguy106/livest
   - YouTube expired cookie detection with auto-refresh from browser
 - **Import Follows** - Import followed channels from Twitch and Chaturbate
 - **Export/Import** - Backup and restore channels and settings
+  - Importing asks whether to take the file's settings as well as its channels
+  - Logins, program paths and arguments, and folders are never taken from an imported file, so a channel list someone shares with you cannot change what runs on your computer
   - Includes app version for compatibility tracking
   - JSON format for easy inspection
 - **Favorites** - Star your favorite channels and filter to show only favorites
@@ -212,9 +214,11 @@ python -m livestream_list
 - `Ctrl+R` / `F5` - Refresh
 - `Ctrl+,` - Preferences
 - `Ctrl+Q` - Quit
-- `Ctrl+Shift+E` - Refresh emotes (chat)
+- `Delete` - Move the highlighted channel to the trash (restore it from View > Trash Bin)
 - `Ctrl+C` - Copy message (chat)
 - `Escape` - Cancel reply / close popup (chat)
+
+The full list is in the app under Help > Keyboard Shortcuts.
 
 ### Adding Channels
 
@@ -229,12 +233,12 @@ python -m livestream_list
 
 **Twitch:**
 1. Open Preferences (`Ctrl+,`) > Accounts tab
-2. Click "Login" to authorize with Twitch
+2. Click "Log in" to authorize with Twitch
 3. Click "Import Follows" to import your followed channels
 
 **Chaturbate:**
 1. Open Preferences (`Ctrl+,`) > Accounts tab
-2. Click "Sign in" to log into Chaturbate
+2. Click "Log in" to log into Chaturbate
 3. Click "Import Follows" to import your followed channels
 
 ### Watching Streams
@@ -251,7 +255,7 @@ The app supports two chat modes (configurable in Preferences > Chat):
 **Built-in Chat** (recommended):
 - Click the chat icon on any live stream to open the built-in chat window
 - Tabbed interface for multiple channels simultaneously
-- Login to Twitch, Kick, or Chaturbate in Preferences > Accounts to send messages
+- Log in to Twitch, Kick, or Chaturbate in Preferences > Accounts to send messages
 - Chaturbate uses embedded web chat with DOM isolation (QWebEngineView)
 - Right-click tab to pop out into standalone window
 - Settings: font size, timestamps, emote providers, badge visibility, tab colors, max messages

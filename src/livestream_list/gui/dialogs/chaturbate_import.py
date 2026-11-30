@@ -26,11 +26,34 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.models import Channel, StreamPlatform
+from ..safe_text import set_plain_text
+from .import_follows import grow_to_fit, import_summary
+from .themed import set_tone
 
 if TYPE_CHECKING:
     from ..app import Application
 
 logger = logging.getLogger(__name__)
+
+# What the user is told for each way the import can fail. The technical
+# reason goes to the log; "Empty API response" told nobody what to do.
+_NOT_LOGGED_IN = (
+    "You are not logged in to Chaturbate. Log in under Preferences > Accounts, then try again."
+)
+_NO_WEBENGINE = (
+    "Importing from Chaturbate needs the Qt WebEngine component, "
+    "which is missing from this install."
+)
+_UNREACHABLE = "Could not reach Chaturbate. Check your connection and try again."
+_NO_FOLLOWS_RETURNED = (
+    "Chaturbate did not return your follows. "
+    "Check that you are still logged in (Preferences > Accounts)."
+)
+
+
+class ImportFailedError(Exception):
+    """An import failure whose text is already written for the user."""
+
 
 # Dismiss Chaturbate's age verification overlay
 _DISMISS_AGE_GATE_JS = """
@@ -157,7 +180,7 @@ class ChaturbateImportDialog(QDialog):
         # Ready page (0)
         ready_page = QWidget()
         ready_layout = QVBoxLayout(ready_page)
-        ready_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ready_layout.addStretch(1)
 
         ready_label = QLabel(
             "Import your followed Chaturbate channels.\n"
@@ -171,12 +194,13 @@ class ChaturbateImportDialog(QDialog):
         import_btn.clicked.connect(self._start_import)
         ready_layout.addWidget(import_btn, 0, Qt.AlignmentFlag.AlignCenter)
 
+        ready_layout.addStretch(1)
         self.stack.addWidget(ready_page)
 
         # Importing page (1)
         importing_page = QWidget()
         importing_layout = QVBoxLayout(importing_page)
-        importing_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        importing_layout.addStretch(1)
 
         self.import_label = QLabel("Fetching followed channels...")
         self.import_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -188,18 +212,20 @@ class ChaturbateImportDialog(QDialog):
         self.import_progress.setRange(0, 0)  # Indeterminate
         importing_layout.addWidget(self.import_progress, 0, Qt.AlignmentFlag.AlignCenter)
 
+        importing_layout.addStretch(1)
         self.stack.addWidget(importing_page)
 
         # Done page (2)
         done_page = QWidget()
         done_layout = QVBoxLayout(done_page)
-        done_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        done_layout.addStretch(1)
 
         self.done_label = QLabel("")
         self.done_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.done_label.setWordWrap(True)
         done_layout.addWidget(self.done_label)
 
+        done_layout.addStretch(1)
         self.stack.addWidget(done_page)
 
         # Close button
@@ -217,12 +243,12 @@ class ChaturbateImportDialog(QDialog):
         from ..chat.chaturbate_web_chat import _get_shared_profile, has_chaturbate_login
 
         if not has_chaturbate_login():
-            self._on_import_complete(ValueError("Not logged in to Chaturbate"))
+            self._on_import_complete(ImportFailedError(_NOT_LOGGED_IN))
             return
 
         profile = _get_shared_profile()
         if not profile:
-            self._on_import_complete(ValueError("QWebEngine not available"))
+            self._on_import_complete(ImportFailedError(_NO_WEBENGINE))
             return
 
         from PySide6.QtWebEngineCore import QWebEnginePage
@@ -239,7 +265,7 @@ class ChaturbateImportDialog(QDialog):
         logger.info(f"Chaturbate import: page loaded ok={ok} url={url}")
 
         if not ok:
-            self._on_import_complete(RuntimeError("Failed to load Chaturbate page"))
+            self._on_import_complete(ImportFailedError(_UNREACHABLE))
             return
 
         if not self._age_gate_handled:
@@ -270,7 +296,7 @@ class ChaturbateImportDialog(QDialog):
     def _fetch_follows(self) -> None:
         """Call Chaturbate API to get all followed rooms."""
         if not self._page:
-            self._on_import_complete(RuntimeError("Page not available"))
+            self._on_import_complete(ImportFailedError(_NO_FOLLOWS_RETURNED))
             return
 
         self.import_label.setText("Querying Chaturbate API...")
@@ -280,14 +306,14 @@ class ChaturbateImportDialog(QDialog):
         """Process API response and create Channel objects."""
         if not isinstance(raw, str) or not raw:
             logger.warning("Chaturbate API: empty result from JS")
-            self._on_import_complete(RuntimeError("Empty API response"))
+            self._on_import_complete(ImportFailedError(_NO_FOLLOWS_RETURNED))
             return
 
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as e:
             logger.warning(f"Chaturbate API: JSON parse error: {e}")
-            self._on_import_complete(RuntimeError(f"JSON parse error: {e}"))
+            self._on_import_complete(ImportFailedError(_NO_FOLLOWS_RETURNED))
             return
 
         online = data.get("online", [])
@@ -322,19 +348,31 @@ class ChaturbateImportDialog(QDialog):
 
         self.import_complete.emit(channels)
 
+    def _show_done(self, message: str, failed: bool = False) -> None:
+        set_plain_text(self.done_label, message)
+        set_tone(self.done_label, "error" if failed else None)
+        self.stack.setCurrentIndex(2)
+        self.close_btn.setEnabled(True)
+        grow_to_fit(self)
+
     def _on_import_complete(self, result: object) -> None:
         """Handle import completion on the main thread."""
+        if isinstance(result, ImportFailedError):
+            self._show_done(str(result), failed=True)
+            return
         if isinstance(result, Exception):
-            self.done_label.setText(f"Import failed: {result}")
-            self.stack.setCurrentIndex(2)
-            self.close_btn.setEnabled(True)
+            logger.warning("Chaturbate import failed: %s", result)
+            self._show_done(_NO_FOLLOWS_RETURNED, failed=True)
             return
 
         channels = result
         if not channels or not isinstance(channels, list):
-            self.done_label.setText("No followed channels found.")
-            self.stack.setCurrentIndex(2)
-            self.close_btn.setEnabled(True)
+            # The page's requests come back empty when the session has
+            # expired, so an empty list is not proof of following nobody.
+            self._show_done(
+                "Chaturbate returned no followed rooms. If you do follow rooms, check "
+                "that you are still logged in (Preferences > Accounts)."
+            )
             return
 
         # Add channels
@@ -349,6 +387,4 @@ class ChaturbateImportDialog(QDialog):
 
         self.app.save_channels()
         self._added_count = added
-        self.done_label.setText(f"Import complete!\nAdded {added} of {len(channels)} channels.")
-        self.stack.setCurrentIndex(2)
-        self.close_btn.setEnabled(True)
+        self._show_done(import_summary(added, len(channels)))

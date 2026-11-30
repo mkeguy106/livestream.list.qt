@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -18,9 +19,19 @@ from ...core.models import StreamPlatform
 from ...core.settings import KickSettings
 from ..emotes.image import ImageSet, ImageSpec
 from ..models import ChatBadge, ChatEmote, ChatMessage, ChatUser, ModerationEvent
-from .base import BaseChatConnection
+from .base import WS_CLOSE_TIMEOUT, BaseChatConnection
 
 logger = logging.getLogger(__name__)
+
+# Held while one connection refreshes the Kick token (see _refresh_auth_token).
+# A threading lock, taken without blocking: the connections run on different
+# threads, each with its own event loop.
+_REFRESH_GUARD = threading.Lock()
+# The access token the last refresh produced and when (time.monotonic()), so
+# a connection that was waiting for the guard can tell "someone has just
+# refreshed it" from "the stored token is merely different from mine".
+_last_refresh: tuple[str, float] = ("", 0.0)
+_REFRESH_REUSE_SECONDS = 60.0
 
 # Kick uses Pusher for WebSocket chat. Kick rotates the Pusher app key (it did
 # in October 2026, and Pusher then rejects the old key with error 4001), so the
@@ -52,8 +63,19 @@ KICK_SYSTEM_BADGES: dict[str, str] = {
     "sub_gifter": f"{KICK_BADGE_BASE}/subGifter.svg",
 }
 
-# Matches [emote:ID:name] in Kick message content
-KICK_EMOTE_RE = re.compile(r"\[emote:(\d+):([^\]]+)\]")
+# Matches [emote:ID:name] in Kick message content. The name is whatever the
+# sender typed between the colon and the bracket, and it ends up in tooltips and
+# the emote picker, so it is limited to characters that cannot form markup.
+# Anything else is left in the message as plain text.
+KICK_EMOTE_RE = re.compile(r"\[emote:(\d+):([\w\-:()!?+$]{1,100})\]")
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
 
 
 def pusher_ws_url(app_key: str, cluster: str) -> str:
@@ -112,7 +134,9 @@ class KickChatConnection(BaseChatConnection):
         super().__init__(parent)
         self._kick_settings = kick_settings
         self._auth_token = kick_settings.access_token if kick_settings else ""
-        self._nick = ""  # Set after fetching user info from Kick API
+        # Our username, for @mention detection. Seeded from the saved login so it
+        # is known even when the lookup at connect time fails (expired token).
+        self._nick = kick_settings.login_name if kick_settings else ""
         self._ws: aiohttp.ClientWebSocketResponse[bool] | None = None
         self._session: aiohttp.ClientSession | None = None
         self._chatroom_id: int | None = None
@@ -134,9 +158,13 @@ class KickChatConnection(BaseChatConnection):
         try:
             self._session = aiohttp.ClientSession()
 
-            # Fetch chatroom_id if not provided
-            if not self._chatroom_id:
-                self._chatroom_id = await self._fetch_chatroom_id(channel_id)
+            # The caller passes chatroom_id for live channels, but the channel
+            # info is still needed once: it is the only source of the broadcaster's
+            # user id (without which nothing can be sent) and the sub badge URLs.
+            if not self._chatroom_id or not self._broadcaster_user_id:
+                fetched_chatroom_id = await self._fetch_chatroom_id(channel_id)
+                if not self._chatroom_id:
+                    self._chatroom_id = fetched_chatroom_id
                 if not self._chatroom_id:
                     self._emit_error(f"Could not find chatroom for {channel_id}")
                     return
@@ -202,11 +230,16 @@ class KickChatConnection(BaseChatConnection):
         Uses a lock to prevent concurrent token refresh races.
         """
         if not self._auth_token:
-            self._emit_error("Cannot send messages without Kick authentication")
+            self._emit_error(
+                "Cannot send: not logged in to Kick. Log in under Preferences > Accounts."
+            )
             return False
 
+        if not self._broadcaster_user_id and self._session and self._channel_id:
+            # The lookup at connect time failed; it may work now
+            await self._fetch_chatroom_id(self._channel_id)
         if not self._broadcaster_user_id:
-            self._emit_error("Unknown broadcaster ID")
+            self._emit_error("Cannot send: could not look up this channel on Kick. Try again.")
             return False
 
         result = await self._do_send(text, reply_to_msg_id)
@@ -229,7 +262,10 @@ class KickChatConnection(BaseChatConnection):
                         self._emit_error("Kick server error after token refresh")
                     return False
                 else:
-                    self._emit_error("Authentication expired - please re-login to Kick")
+                    self._emit_error(
+                        "Cannot send: your Kick login has expired. "
+                        "Log in to Kick again under Preferences > Accounts."
+                    )
                     return False
 
         if result == "rate_limited":
@@ -262,13 +298,20 @@ class KickChatConnection(BaseChatConnection):
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             }
-            payload = {
+            payload: dict[str, Any] = {
                 "broadcaster_user_id": self._broadcaster_user_id,
                 "content": text,
                 "type": "user",
             }
+            # Kick documents the field as reply_to_message_id, a UUID string
+            # (docs.kick.com, POST /public/v1/chat). An id of any other shape
+            # cannot be a Kick message, so send it as a normal message rather
+            # than have the whole send rejected.
             if reply_to_msg_id:
-                payload["reply_to_original_message_id"] = int(reply_to_msg_id)
+                if _is_uuid(reply_to_msg_id):
+                    payload["reply_to_message_id"] = reply_to_msg_id
+                else:
+                    logger.warning("Kick reply target is not a message UUID; sending without it")
             logger.debug(f"Kick send_message payload: {payload}")
 
             assert self._session is not None
@@ -299,10 +342,35 @@ class KickChatConnection(BaseChatConnection):
             return False
 
     async def _refresh_auth_token(self) -> bool:
-        """Refresh the OAuth access token using the refresh token."""
+        """Refresh the OAuth access token using the refresh token.
+
+        One refresh at a time across every Kick connection. Each has its own
+        thread, and after a long sleep they all find the token expired
+        together. Kick replaces the refresh token on use, so only the first
+        of several posts of the same one can succeed; the others take the
+        token that one stored.
+        """
         if not self._kick_settings or not self._kick_settings.refresh_token:
             logger.warning("No refresh token available for Kick")
             return False
+
+        while not _REFRESH_GUARD.acquire(blocking=False):
+            await asyncio.sleep(0.05)
+        try:
+            token, at = _last_refresh
+            current = self._kick_settings.access_token
+            fresh = time.monotonic() - at < _REFRESH_REUSE_SECONDS
+            if token and fresh and current == token and current != self._auth_token:
+                # Another connection has just refreshed it: use that one
+                self._auth_token = current
+                return True
+            return await self._post_token_refresh()
+        finally:
+            _REFRESH_GUARD.release()
+
+    async def _post_token_refresh(self) -> bool:
+        """Ask Kick for a new access token. Call with ``_REFRESH_GUARD`` held."""
+        assert self._kick_settings is not None
 
         from ..auth.kick_auth import DEFAULT_KICK_CLIENT_ID, DEFAULT_KICK_CLIENT_SECRET
 
@@ -334,12 +402,18 @@ class KickChatConnection(BaseChatConnection):
                     return False
 
                 # Update local token and persist to settings
+                global _last_refresh
                 self._auth_token = new_token
                 self._kick_settings.access_token = new_token
+                _last_refresh = (new_token, time.monotonic())
                 new_refresh = token_data.get("refresh_token")
                 if new_refresh:
                     self._kick_settings.refresh_token = new_refresh
                 logger.info("Kick token refreshed successfully")
+                # Have the new tokens written to disk now. If Kick rotated the
+                # refresh token, the saved one is already dead, and a crash before
+                # the next unrelated save would lose the login.
+                self.settings_changed.emit()
                 return True
         except Exception as e:
             logger.error(f"Kick token refresh error: {e}")
@@ -381,8 +455,11 @@ class KickChatConnection(BaseChatConnection):
                 "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
             }
             assert self._session is not None
-            async with self._session.get(url, headers=headers) as resp:
+            async with self._session.get(
+                url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)
+            ) as resp:
                 if resp.status != 200:
+                    logger.debug(f"Kick channel info for {channel_id}: status={resp.status}")
                     return None
                 data = await resp.json()
 
@@ -414,34 +491,49 @@ class KickChatConnection(BaseChatConnection):
         if not self._auth_token or not self._session:
             return
         try:
-            headers = {
-                "Authorization": f"Bearer {self._auth_token}",
-                "Accept": "application/json",
-            }
-            async with self._session.get(
-                "https://api.kick.com/public/v1/users",
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    # Public API returns {"data": [{"user_id": ..., "name": ..., ...}]}
-                    users = data.get("data", [])
-                    if users:
-                        username = users[0].get("name", "")
-                        if username:
-                            self._nick = username
-                            logger.info(f"Kick authenticated as: {username}")
-                else:
-                    logger.debug(f"Kick user info fetch failed (status={resp.status})")
+            status = await self._request_our_nick()
+            if status == 401:
+                # Access token expired. Refresh it now rather than on the first
+                # send, so the name is known for the whole session.
+                async with self._refresh_lock:
+                    refreshed = await self._refresh_auth_token()
+                if refreshed:
+                    status = await self._request_our_nick()
+            if status != 200:
+                logger.debug(f"Kick user info fetch failed (status={status})")
         except Exception as e:
             logger.debug(f"Failed to fetch Kick user info: {e}")
+
+    async def _request_our_nick(self) -> int:
+        """Ask Kick who the token belongs to; returns the HTTP status."""
+        assert self._session is not None
+        headers = {
+            "Authorization": f"Bearer {self._auth_token}",
+            "Accept": "application/json",
+        }
+        async with self._session.get(
+            "https://api.kick.com/public/v1/users",
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                # Public API returns {"data": [{"user_id": ..., "name": ..., ...}]}
+                users = data.get("data", [])
+                if users:
+                    username = users[0].get("name", "")
+                    if username:
+                        self._nick = username
+                        logger.info(f"Kick authenticated as: {username}")
+            return int(resp.status)
 
     async def _read_loop(self) -> None:
         """Main read loop for incoming Pusher messages."""
         assert self._ws is not None
-        async for msg in self._ws:
-            if self._should_stop:
+        frames = self._ws.__aiter__()
+        while True:
+            msg = await self._next_frame(frames, self._send_keepalive_ping)
+            if msg is None or self._should_stop:
                 break
 
             if msg.type == aiohttp.WSMsgType.TEXT:
@@ -459,6 +551,14 @@ class KickChatConnection(BaseChatConnection):
                 break
 
         self._flush_batch()
+
+    async def _send_keepalive_ping(self) -> None:
+        """Ask Pusher for a pong; any reply shows the socket is still alive.
+
+        Pusher never pings on its own: its protocol leaves that to the client.
+        """
+        if self._ws and not self._ws.closed:
+            await self._ws.send_str(json.dumps({"event": "pusher:ping", "data": {}}))
 
     async def _handle_pusher_event(self, data: dict[str, Any]) -> None:
         """Handle a Pusher WebSocket event."""
@@ -621,7 +721,10 @@ class KickChatConnection(BaseChatConnection):
     async def _cleanup(self) -> None:
         """Clean up WebSocket and session."""
         if self._ws and not self._ws.closed:
-            await self._ws.close()
+            try:
+                await asyncio.wait_for(self._ws.close(), timeout=WS_CLOSE_TIMEOUT)
+            except asyncio.TimeoutError:
+                pass  # aiohttp drops the transport when close() is cancelled
         self._ws = None
         if self._session and not self._session.closed:
             await self._session.close()

@@ -7,6 +7,8 @@ session cookies are unavailable.
 
 import asyncio
 import logging
+import random
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -14,7 +16,7 @@ import aiohttp
 
 from ..core.models import Channel, Livestream, StreamPlatform
 from ..core.settings import ChaturbateSettings
-from .base import BaseApiClient, safe_json
+from .base import BaseApiClient, describe_error, safe_json
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,25 @@ BASE_URL = "https://chaturbate.com"
 # Measured: 107 channels at 6 concurrent finish in ~2.4s with no 429s. The
 # refresh waits on every platform, so a slow fallback stalls all of them.
 INDIVIDUAL_CONCURRENCY = 6
+
+# Rooms per page of the bulk room-list API.
+BULK_PAGE_SIZE = 90
+
+# The most pages the followed-rooms list is read to. Without a valid login the
+# endpoint ignores follow=true and answers with every room on the site (about
+# 8,000, or 90 sequential requests per refresh), so a total beyond this means
+# it is not a followed list and the per-channel fallback is used instead.
+BULK_MAX_PAGES = 10
+
+# Channels with this imported_by came from the account's followed list.
+FOLLOWS_IMPORT_TAG = "chaturbate_follows"
+
+# While signed in, a room the account is not known to follow has to be asked
+# about one request at a time. One that was offline is asked again no later
+# than this many seconds on (each at a random point in the second half of the
+# window, so they do not all come due in the same refresh). Without the delay
+# a list of rooms added by URL cost one request per room on every refresh.
+UNFOLLOWED_RECHECK_SECONDS = 300.0
 
 
 class ChaturbateApiClient(BaseApiClient):
@@ -38,6 +59,14 @@ class ChaturbateApiClient(BaseApiClient):
     def __init__(self, settings: ChaturbateSettings) -> None:
         super().__init__()
         self.settings = settings
+        # When each room was first seen live. Only the bulk API reports a real
+        # start time, so without it this is the best "live since" available.
+        self._first_seen_live: dict[str, datetime] = {}
+        # Rooms that have appeared in the account's followed list this session.
+        self._seen_followed: set[str] = set()
+        # When each offline room the account is not known to follow is next
+        # due a direct check (time.monotonic()).
+        self._unfollowed_due: dict[str, float] = {}
 
     @property
     def platform(self) -> StreamPlatform:
@@ -110,6 +139,7 @@ class ChaturbateApiClient(BaseApiClient):
                 is_live = room_status == "public"
 
                 if not is_live:
+                    self._first_seen_live.pop(channel.channel_id.lower(), None)
                     return Livestream(channel=channel, live=False, room_status=room_status)
 
                 viewers = data.get("num_viewers", 0)
@@ -126,7 +156,7 @@ class ChaturbateApiClient(BaseApiClient):
                     live=True,
                     title=title,
                     viewers=viewers,
-                    start_time=datetime.now(timezone.utc),
+                    start_time=self._live_since(channel),
                     is_mature=True,
                     room_status="public",
                 )
@@ -137,15 +167,24 @@ class ChaturbateApiClient(BaseApiClient):
             return Livestream(
                 channel=channel,
                 live=False,
-                error_message=str(e),
+                error_message=describe_error(e),
             )
+
+    def _live_since(self, channel: Channel) -> datetime:
+        """When this room was first seen live, for sources with no start time.
+
+        Using the time of each poll instead reset the uptime on every refresh.
+        """
+        return self._first_seen_live.setdefault(
+            channel.channel_id.lower(), datetime.now(timezone.utc)
+        )
 
     async def get_livestreams(self, channels: list[Channel]) -> list[Livestream]:
         """Get livestream status for multiple channels.
 
-        Uses the bulk room-list API when session cookies are available
-        (1-2 requests for all followed channels). Falls back to individual
-        requests, a few at a time, otherwise.
+        Uses the bulk room-list API when signed in (1-2 requests for all
+        followed channels, plus one each for channels the account may not
+        follow). Falls back to individual requests, a few at a time, otherwise.
         """
         if not channels:
             return []
@@ -164,11 +203,15 @@ class ChaturbateApiClient(BaseApiClient):
     async def _get_livestreams_bulk(self, channels: list[Channel]) -> list[Livestream] | None:
         """Use room-list/?follow=true bulk API to check all channels.
 
-        Returns None if session cookies are unavailable (triggers fallback).
+        Returns None when there is no usable login session (triggers fallback).
         """
         cookie_str = self._get_cookie_string()
-        if not cookie_str:
-            logger.debug("Chaturbate bulk: no cookies available, skipping")
+        cookie_names = {part.split("=", 1)[0].strip() for part in cookie_str.split(";")}
+        # Any visit to the site leaves long-lived anonymous cookies behind, and
+        # with those alone the endpoint lists the whole site. Only a login
+        # session makes follow=true mean anything.
+        if "sessionid" not in cookie_names:
+            logger.debug("Chaturbate bulk: not signed in, skipping")
             return None
 
         # Fetch all online followed rooms (paginated, typically 1-2 requests)
@@ -177,12 +220,14 @@ class ChaturbateApiClient(BaseApiClient):
         headers = {**self._get_headers(), "Cookie": cookie_str}
 
         # Log cookie names (not values) for debugging
-        cookie_names = [c.split("=")[0] for c in cookie_str.split("; ")]
-        logger.debug(f"Chaturbate bulk: using cookies: {cookie_names}")
+        logger.debug(f"Chaturbate bulk: using cookies: {sorted(cookie_names)}")
 
         try:
             while True:
-                url = f"{BASE_URL}/api/ts/roomlist/room-list/?follow=true&limit=90&offset={offset}"
+                url = (
+                    f"{BASE_URL}/api/ts/roomlist/room-list/"
+                    f"?follow=true&limit={BULK_PAGE_SIZE}&offset={offset}"
+                )
                 async with self.session.get(
                     url,
                     headers=headers,
@@ -208,22 +253,34 @@ class ChaturbateApiClient(BaseApiClient):
                     if offset == 0:
                         logger.debug(f"Chaturbate room-list sample keys: {list(rooms[0].keys())}")
 
+                    # A session that has expired on the server still sends its
+                    # cookie, and is answered with the site-wide list.
+                    if self._is_site_wide_list(rooms, total):
+                        logger.warning(
+                            "Chaturbate bulk API: not a followed-rooms list "
+                            f"(total_count={total}); the login has probably expired"
+                        )
+                        return None
+
                     for room in rooms:
                         username = self._extract_username(room)
                         if username:
                             online_rooms[username] = room
 
-                    total = data.get("total_count", 0)
-                    offset += 90
+                    offset += BULK_PAGE_SIZE
                     if offset >= total:
                         break
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.warning(f"Chaturbate bulk API error: {e!r}")
             return None
 
+        self._seen_followed.update(online_rooms)
+
         # Build results
         results: list[Livestream] = []
         live_indices: list[int] = []
+        unfollowed_indices: list[int] = []
+        now = time.monotonic()
         for channel in channels:
             cid = channel.channel_id.lower()
             room = online_rooms.get(cid)
@@ -231,7 +288,34 @@ class ChaturbateApiClient(BaseApiClient):
                 live_indices.append(len(results))
                 results.append(self._room_to_livestream(channel, room))
             else:
+                if self._is_known_followed(channel):
+                    self._first_seen_live.pop(cid, None)
+                elif self._unfollowed_due.get(cid, 0.0) <= now:
+                    unfollowed_indices.append(len(results))
                 results.append(Livestream(channel=channel, live=False))
+
+        # The list only covers rooms the account follows. A room added by URL
+        # that it does not follow is never in it, so absence says nothing about
+        # those: ask for each one directly. One that answers "offline" is left
+        # alone for a few minutes; anything else (live, a private show, a
+        # failed request) is asked about again on the next refresh.
+        if unfollowed_indices:
+            checked = await self._get_livestreams_individual(
+                [results[i].channel for i in unfollowed_indices]
+            )
+            now = time.monotonic()
+            for idx, livestream in zip(unfollowed_indices, checked):
+                results[idx] = livestream
+                cid = livestream.channel.channel_id.lower()
+                if self._is_plainly_offline(livestream):
+                    self._unfollowed_due[cid] = now + UNFOLLOWED_RECHECK_SECONDS * random.uniform(
+                        0.5, 1.0
+                    )
+                else:
+                    self._unfollowed_due.pop(cid, None)
+        listed = {channel.channel_id.lower() for channel in channels}
+        for cid in [cid for cid in self._unfollowed_due if cid not in listed]:
+            del self._unfollowed_due[cid]
 
         # Check room_status for live channels (small set, fast)
         # to detect private/hidden shows reported as online by bulk API
@@ -282,7 +366,7 @@ class ChaturbateApiClient(BaseApiClient):
                 try:
                     return await self.get_livestream(channel)
                 except Exception as e:
-                    return Livestream(channel=channel, live=False, error_message=str(e))
+                    return Livestream(channel=channel, live=False, error_message=describe_error(e))
 
         return list(await asyncio.gather(*(check(ch) for ch in channels)))
 
@@ -295,14 +379,36 @@ class ChaturbateApiClient(BaseApiClient):
         except ImportError:
             return ""
 
+    def _is_known_followed(self, channel: Channel) -> bool:
+        """Whether the signed-in account is known to follow this room."""
+        return (
+            channel.imported_by == FOLLOWS_IMPORT_TAG
+            or channel.channel_id.lower() in self._seen_followed
+        )
+
+    @staticmethod
+    def _is_plainly_offline(livestream: Livestream) -> bool:
+        """Whether a direct check answered, and said the room is simply offline."""
+        return (
+            not livestream.live
+            and not livestream.error_message
+            and livestream.room_status in (None, "offline")
+        )
+
+    @staticmethod
+    def _is_site_wide_list(rooms: list[dict[str, Any]], total: int) -> bool:
+        """Whether a room-list page is the whole site rather than followed rooms."""
+        if total > BULK_PAGE_SIZE * BULK_MAX_PAGES:
+            return True
+        return any(room.get("is_following") is False for room in rooms)
+
     @staticmethod
     def _extract_username(room: dict[str, Any]) -> str:
         """Extract username from a room-list API response item."""
         val = room.get("username", "")
         return str(val).lower() if val else ""
 
-    @staticmethod
-    def _room_to_livestream(channel: Channel, room: dict[str, Any]) -> Livestream:
+    def _room_to_livestream(self, channel: Channel, room: dict[str, Any]) -> Livestream:
         """Convert a room-list API item to a Livestream object."""
         viewers = room.get("num_users", 0)
         if isinstance(viewers, str):
@@ -314,7 +420,7 @@ class ChaturbateApiClient(BaseApiClient):
         title = room.get("room_subject", room.get("subject", ""))
 
         # Parse start time from the API response
-        start_time = datetime.now(timezone.utc)
+        start_time: datetime | None = None
         start_dt = room.get("start_dt_utc")
         if start_dt:
             try:
@@ -322,7 +428,9 @@ class ChaturbateApiClient(BaseApiClient):
                 if start_time.tzinfo is None:
                     start_time = start_time.replace(tzinfo=timezone.utc)
             except (ValueError, AttributeError):
-                pass
+                start_time = None
+        if start_time is None:
+            start_time = self._live_since(channel)
 
         return Livestream(
             channel=channel,

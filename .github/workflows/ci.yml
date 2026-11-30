@@ -26,7 +26,8 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libhunspell-dev libegl1
+          # libpulse0: QtMultimedia (the hover preview) will not import without it
+          sudo apt-get install -y libhunspell-dev libegl1 libpulse0
 
       - name: Install package with dev dependencies
         run: pip install -e ".[dev]"

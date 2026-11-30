@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ...core.text_offsets import from_utf16_offset, to_utf16_offset, utf16_len
 from ..theme import get_theme
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,9 @@ class MentionCompleter(QWidget):
         super().__init__(parent)
         self._input = input_widget
         self._usernames: dict[str, str] = {}  # display_name_lower -> display_name
-        self._trigger_pos: int = -1  # Position of the '@' trigger
+        # Position of the '@' trigger, as a Python (code point) index into the
+        # input text. Qt's cursor positions are UTF-16 offsets; see text_offsets.
+        self._trigger_pos: int = -1
         self._active = False
 
         self._setup_ui()
@@ -128,7 +131,7 @@ class MentionCompleter(QWidget):
 
     def _on_text_changed(self, text: str) -> None:
         """Check for '@' trigger and update suggestions."""
-        cursor_pos = self._input.cursorPosition()
+        cursor_pos = from_utf16_offset(text, self._input.cursorPosition())
 
         # Find the last '@' before cursor
         trigger_pos = text.rfind("@", 0, cursor_pos)
@@ -158,12 +161,9 @@ class MentionCompleter(QWidget):
         self._list.clear()
         partial_lower = partial.lower()
 
-        matches: list[str] = []
-        for name_lower, name in self._usernames.items():
-            if partial_lower in name_lower:
-                matches.append(name)
-                if len(matches) >= MAX_SUGGESTIONS:
-                    break
+        matches = [
+            name for name_lower, name in self._usernames.items() if partial_lower in name_lower
+        ]
 
         if not matches:
             self._dismiss()
@@ -176,6 +176,8 @@ class MentionCompleter(QWidget):
                 x.lower(),
             )
         )
+        # Cut after sorting, so the best matches are the ones that are kept
+        matches = matches[:MAX_SUGGESTIONS]
 
         for name in matches:
             item = QListWidgetItem(name)
@@ -191,14 +193,18 @@ class MentionCompleter(QWidget):
     def _on_item_activated(self, item: QListWidgetItem) -> None:
         """Handle username selection from the list."""
         username = item.text()
-        if self._trigger_pos >= 0:
-            cursor_pos = self._input.cursorPosition()
-            trigger_pos = self._trigger_pos  # Save before setText triggers textChanged
-            # Replace from '@' to cursor with @username + space
-            text = self._input.text()
-            new_text = text[:trigger_pos] + "@" + username + " " + text[cursor_pos:]
-            self._input.setText(new_text)
-            self._input.setCursorPosition(trigger_pos + len(username) + 2)
+        text = self._input.text()
+        cursor_pos = from_utf16_offset(text, self._input.cursorPosition())
+        trigger_pos = self._trigger_pos  # Save before the edit triggers textChanged
+        # Only edit if the popup still describes the text: the caret can be
+        # moved with the mouse while it is open.
+        if 0 <= trigger_pos < cursor_pos and text[trigger_pos] == "@":
+            # Replace from '@' to cursor with @username + space. Selecting and
+            # inserting keeps the edit on the undo stack; setText() would clear it.
+            self._input.setSelection(
+                to_utf16_offset(text, trigger_pos), utf16_len(text[trigger_pos:cursor_pos])
+            )
+            self._input.insert("@" + username + " ")
 
         self._dismiss()
         # Restore focus to input after mouse selection

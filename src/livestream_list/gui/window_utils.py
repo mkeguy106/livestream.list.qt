@@ -1,15 +1,19 @@
 """Shared window utility functions (always-on-top via KWin / Qt fallback)."""
 
+import json
 import logging
 import os
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QMainWindow
 
 from ..core.platform import IS_FLATPAK
+from .kwin_placement import WAYLAND_APP_ID, expected_captions
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +32,82 @@ def is_kde_plasma() -> bool:
     return "kde" in desktop
 
 
+# Sets one boolean property on our own windows. Everything that varies is in
+# CONFIG; nothing is ever spliced into the code below.
+_SET_PROPERTY_SCRIPT_BODY = """
+(function () {
+    var appId = CONFIG.appId.toLowerCase();
+
+    function isOurs(w) {
+        // Wayland reports the app id as resourceClass. On X11 resourceClass
+        // is WM_CLASS, and the app id arrives as desktopFileName instead.
+        return String(w.resourceClass).toLowerCase() === appId
+            || String(w.desktopFileName).toLowerCase() === appId;
+    }
+
+    function isNamed(caption) {
+        if (CONFIG.captions.indexOf(caption) !== -1) {
+            return true;
+        }
+        // KWin can append to a caption (" <2>" for a duplicate title), so
+        // the full "Title - App" caption is also accepted as a prefix.
+        for (var i = 0; i < CONFIG.captionPrefixes.length; i++) {
+            if (caption.indexOf(CONFIG.captionPrefixes[i]) === 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    var windows = workspace.windowList();
+    for (var i = 0; i < windows.length; i++) {
+        var w = windows[i];
+        if (isOurs(w) && isNamed(String(w.caption))) {
+            w[CONFIG.property] = CONFIG.value;
+        }
+    }
+})();
+"""
+
+
+def build_window_property_script(
+    titles: Sequence[str],
+    prop: str,
+    value: bool,
+    *,
+    display_name: str,
+    app_id: str = WAYLAND_APP_ID,
+) -> str:
+    """Render a KWin script that sets ``prop`` on our windows titled ``titles``.
+
+    Window titles are not ours to trust: a chat pop-out is titled after the
+    channel's display name, which the channel owner (or an imported channel
+    file) chooses. KWin scripts can call any session D-Bus service, so a
+    title must never become code. Titles travel as ASCII-escaped JSON data,
+    the same way `kwin_placement.build_script` does it.
+
+    Only windows carrying our own app id are touched. Matching on the caption
+    alone set keep-above on any application's window whose title happened to
+    start with "Chat".
+    """
+    captions: list[str] = []
+    prefixes: list[str] = []
+    for title in titles:
+        expected = expected_captions(title, display_name)
+        captions.extend(expected)
+        if len(expected) > 1:
+            prefixes.append(expected[0])
+    config = {
+        "appId": app_id,
+        "captions": captions,
+        "captionPrefixes": prefixes,
+        "property": prop,
+        "value": bool(value),
+    }
+    payload = json.dumps(config, ensure_ascii=True, sort_keys=True)
+    return f"var CONFIG = {payload};\n{_SET_PROPERTY_SCRIPT_BODY}"
+
+
 def kwin_set_keep_above(windows: list[QMainWindow], on_top: bool) -> None:
     """Use KWin scripting via D-Bus to set keepAbove on windows.
 
@@ -38,19 +118,8 @@ def kwin_set_keep_above(windows: list[QMainWindow], on_top: bool) -> None:
     if not titles:
         return
 
-    # Match by prefix — KDE appends " — AppName" to the Qt windowTitle
-    conditions = " || ".join(f'c.caption.indexOf("{title}") === 0' for title in titles)
-    value = "true" if on_top else "false"
-    script_content = (
-        "var clients = workspace.windowList();\n"
-        "for (var i = 0; i < clients.length; i++) {\n"
-        "    var c = clients[i];\n"
-        f"    if ({conditions}) {{\n"
-        f'        console.log("LLQT AoT: matched [" + c.caption + "] keepAbove=" '
-        f'            + c.keepAbove + " -> {value}");\n'
-        f"        c.keepAbove = {value};\n"
-        "    }\n"
-        "}\n"
+    script_content = build_window_property_script(
+        titles, "keepAbove", on_top, display_name=QGuiApplication.applicationDisplayName()
     )
 
     if IS_FLATPAK:
@@ -133,15 +202,11 @@ def kwin_skip_close_animation(window_title: str, skip: bool) -> None:
     This prevents KDE's close animation from triggering when Qt recreates
     the native window surface (e.g. when the first QWebEngineView is added).
     """
-    value = "true" if skip else "false"
-    script_content = (
-        "var clients = workspace.windowList();\n"
-        "for (var i = 0; i < clients.length; i++) {\n"
-        "    var c = clients[i];\n"
-        f'    if (c.caption.indexOf("{window_title}") === 0) {{\n'
-        f"        c.skipCloseAnimation = {value};\n"
-        "    }\n"
-        "}\n"
+    script_content = build_window_property_script(
+        [window_title],
+        "skipCloseAnimation",
+        skip,
+        display_name=QGuiApplication.applicationDisplayName(),
     )
 
     if IS_FLATPAK:

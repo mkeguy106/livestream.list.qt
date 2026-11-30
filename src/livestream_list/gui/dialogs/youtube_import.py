@@ -19,10 +19,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..safe_text import set_plain_text
+from .import_follows import grow_to_fit, import_summary
+from .themed import set_tone
+
 if TYPE_CHECKING:
     from ..app import Application
 
 logger = logging.getLogger(__name__)
+
+_NOT_LOGGED_IN = (
+    "You are not logged in to YouTube. Log in under Preferences > Accounts, then try again."
+)
 
 
 class YouTubeImportDialog(QDialog):
@@ -35,6 +43,8 @@ class YouTubeImportDialog(QDialog):
         super().__init__(parent)
         self.app = app
         self._added_count = 0
+        # How many subscriptions YouTube returned before the livestream filter.
+        self._fetched_count = 0
 
         self.setWindowTitle("Import YouTube Subscriptions")
         self.setMinimumWidth(400)
@@ -49,7 +59,7 @@ class YouTubeImportDialog(QDialog):
         # Ready page (0)
         ready_page = QWidget()
         ready_layout = QVBoxLayout(ready_page)
-        ready_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ready_layout.addStretch(1)
 
         ready_label = QLabel(
             "Import your YouTube subscriptions as channels.\n"
@@ -72,12 +82,13 @@ class YouTubeImportDialog(QDialog):
         import_btn.clicked.connect(self._start_import)
         ready_layout.addWidget(import_btn, 0, Qt.AlignmentFlag.AlignCenter)
 
+        ready_layout.addStretch(1)
         self.stack.addWidget(ready_page)
 
         # Importing page (1)
         importing_page = QWidget()
         importing_layout = QVBoxLayout(importing_page)
-        importing_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        importing_layout.addStretch(1)
 
         self.import_label = QLabel("Fetching subscriptions...")
         self.import_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -88,18 +99,20 @@ class YouTubeImportDialog(QDialog):
         self.import_progress.setRange(0, 0)  # Indeterminate
         importing_layout.addWidget(self.import_progress, 0, Qt.AlignmentFlag.AlignCenter)
 
+        importing_layout.addStretch(1)
         self.stack.addWidget(importing_page)
 
         # Done page (2)
         done_page = QWidget()
         done_layout = QVBoxLayout(done_page)
-        done_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        done_layout.addStretch(1)
 
         self.done_label = QLabel("")
         self.done_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.done_label.setWordWrap(True)
         done_layout.addWidget(self.done_label)
 
+        done_layout.addStretch(1)
         self.stack.addWidget(done_page)
 
         # Close button
@@ -120,7 +133,7 @@ class YouTubeImportDialog(QDialog):
 
         cookies = get_youtube_cookie_string()
         if not cookies:
-            self._on_import_complete(ValueError("Not logged in to YouTube"))
+            self._show_done(_NOT_LOGGED_IN, failed=True)
             return
 
         import threading
@@ -138,6 +151,7 @@ class YouTubeImportDialog(QDialog):
                 asyncio.set_event_loop(loop)
                 try:
                     channels = loop.run_until_complete(client.get_subscriptions(cookies))
+                    self._fetched_count = len(channels)
 
                     if self._filter_livestreams and channels:
                         # Filter to only channels that do livestreams
@@ -164,19 +178,40 @@ class YouTubeImportDialog(QDialog):
         self.import_progress.setRange(0, total)
         self.import_progress.setValue(checked)
 
+    def _show_done(self, message: str, failed: bool = False) -> None:
+        # Failure text can carry a reply from the network: plain text only.
+        set_plain_text(self.done_label, message)
+        set_tone(self.done_label, "error" if failed else None)
+        self.stack.setCurrentIndex(2)
+        self.close_btn.setEnabled(True)
+        grow_to_fit(self)
+
     def _on_import_complete(self, result: object) -> None:
         """Handle import completion on the main thread."""
         if isinstance(result, Exception):
-            self.done_label.setText(f"Import failed: {result}")
-            self.stack.setCurrentIndex(2)
-            self.close_btn.setEnabled(True)
+            reason = str(result) or type(result).__name__
+            self._show_done(
+                "Could not get your subscriptions from YouTube. Check your connection and "
+                "that you are still logged in (Preferences > Accounts), then try again.\n\n"
+                f"Details: {reason[:300]}",
+                failed=True,
+            )
             return
 
         channels = result
         if not channels or not isinstance(channels, list):
-            self.done_label.setText("No subscriptions found.")
-            self.stack.setCurrentIndex(2)
-            self.close_btn.setEnabled(True)
+            if self._fetched_count:
+                # The filter removed everything; that is not "no subscriptions".
+                self._show_done(
+                    f"None of your {self._fetched_count} subscriptions has livestreams, so "
+                    "nothing was imported. To import them anyway, close this window and "
+                    'try again with "Only import channels that do livestreams" unticked.'
+                )
+            else:
+                self._show_done(
+                    "YouTube returned no subscriptions for this account. If you do have "
+                    "subscriptions, log out and log in again in Preferences > Accounts."
+                )
             return
 
         # Add channels
@@ -191,6 +226,8 @@ class YouTubeImportDialog(QDialog):
 
         self.app.save_channels()
         self._added_count = added
-        self.done_label.setText(f"Import complete!\nAdded {added} of {len(channels)} channels.")
-        self.stack.setCurrentIndex(2)
-        self.close_btn.setEnabled(True)
+        message = import_summary(added, len(channels))
+        filtered_out = self._fetched_count - len(channels)
+        if filtered_out > 0:
+            message += f"\n{filtered_out} subscriptions without livestreams were left out."
+        self._show_done(message)

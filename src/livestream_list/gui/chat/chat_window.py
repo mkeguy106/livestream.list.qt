@@ -9,6 +9,7 @@ from PySide6.QtGui import (
     QDrag,
     QDropEvent,
     QEnterEvent,
+    QGuiApplication,
     QIcon,
     QMouseEvent,
     QPainter,
@@ -17,12 +18,15 @@ from PySide6.QtGui import (
     QResizeEvent,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QCompleter,
     QDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
@@ -31,11 +35,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...chat.manager import ChatManager
+from ...chat.manager import ChatManager, web_login_state
 from ...chat.models import HypeTrainEvent, ModerationEvent
 from ...core.models import Livestream, StreamPlatform
 from ...core.settings import Settings
 from ..kwin_placement import PLACEMENT_ROLE_CHAT, KWinPlacement, Rect
+from ..safe_text import set_plain_text
 from ..theme import contrasting_text_color, get_theme
 from ..window_utils import (
     apply_always_on_top,
@@ -46,6 +51,11 @@ from ..window_utils import (
 from .chat_widget import ChatWidget
 
 logger = logging.getLogger(__name__)
+
+# Position of the Accounts tab in the Preferences dialog
+# (gui/dialogs/preferences/dialog.py), which can only be opened on a tab by
+# index. tests/test_ux_chat_window.py checks it against the dialog.
+PREFERENCES_ACCOUNTS_TAB = 4
 
 
 def _platform_qcolor(platform: StreamPlatform) -> QColor:
@@ -95,7 +105,7 @@ class _NewWhisperDialog(QDialog):
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
         btn_layout.addWidget(cancel_btn)
-        ok_btn = QPushButton("Open DM")
+        ok_btn = QPushButton("Open Whisper")
         ok_btn.setDefault(True)
         ok_btn.clicked.connect(self.accept)
         btn_layout.addWidget(ok_btn)
@@ -178,8 +188,10 @@ class _TabButton(QWidget):
             icon_label.setStyleSheet("background: transparent;")
             layout.addWidget(icon_label)
 
-        # Text label
-        self._label = QLabel(text)
+        # Text label. The title is a channel or whisper partner's display
+        # name, so it is shown as written rather than parsed as rich text.
+        self._label = QLabel()
+        set_plain_text(self._label, text)
         theme = get_theme()
         self._label.setStyleSheet(f"color: {theme.text_secondary}; background: transparent;")
         layout.addWidget(self._label)
@@ -474,7 +486,11 @@ class _FlowTabBar(QWidget):
             if self.rect().contains(pos):
                 # Still inside tab bar — reorder tabs
                 target = self.tab_at(pos)
-                if target >= 0 and target != self._drag_index:
+                if (
+                    target >= 0
+                    and target != self._drag_index
+                    and self._drag_passed_midpoint(target, pos)
+                ):
                     self._move_tab(self._drag_index, target)
                     self._drag_index = target
             else:
@@ -487,6 +503,26 @@ class _FlowTabBar(QWidget):
                 self._start_dnd_drag(drag_index)
                 return
         super().mouseMoveEvent(event)
+
+    def _drag_passed_midpoint(self, target: int, pos: QPoint) -> bool:
+        """Whether the dragged tab should now swap places with the tab at target.
+
+        Swapping as soon as the pointer entered a wider neighbour left the
+        pointer over that same neighbour at its new index, so the next motion
+        event swapped straight back, and so on for every event. The pointer
+        has to pass the neighbour's midpoint in the direction of travel first;
+        after the swap it is then on the far side of that midpoint.
+        """
+        dragged = self._tabs[self._drag_index].geometry()
+        over = self._tabs[target].geometry()
+        if over.y() != dragged.y():
+            # A different row of the wrapped bar: judge by vertical travel.
+            if over.y() > dragged.y():
+                return pos.y() >= over.center().y()
+            return pos.y() <= over.center().y()
+        if target > self._drag_index:
+            return pos.x() >= over.center().x()
+        return pos.x() <= over.center().x()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._drag_tab is not None:
@@ -563,11 +599,19 @@ class FlowTabWidget(QWidget):
         """Return the tab bar for context menu support."""
         return self._tab_bar
 
-    def addTab(self, widget: QWidget, icon: QIcon, label: str) -> int:  # noqa: N802
-        """Add a tab with icon and label, return the index."""
+    def addTab(  # noqa: N802
+        self, widget: QWidget, icon: QIcon, label: str, activate: bool = True
+    ) -> int:
+        """Add a tab with icon and label, return the index.
+
+        With activate=False the tab is added in the background, leaving the
+        current tab and keyboard focus alone. The first tab is always
+        activated, since there is nothing else to show.
+        """
         stack_idx = self._stack.addWidget(widget)
         self._tab_bar.add_tab(icon, label)
-        self.setCurrentIndex(stack_idx)
+        if activate or self._current_index < 0:
+            self.setCurrentIndex(stack_idx)
         return stack_idx
 
     def removeTab(self, index: int) -> None:  # noqa: N802
@@ -682,18 +726,20 @@ class ChatWindow(QMainWindow):
         self.setMinimumSize(350, 400)
 
         # Restore window geometry from settings. Position goes through KWin
-        # because Wayland ignores move(); see gui/kwin_placement.py.
+        # because Wayland ignores move(); see gui/kwin_placement.py. Where
+        # KWin is not there to do it (Windows, X11, other desktops), move()
+        # works and is the only thing that will put the window back.
         ws = self.settings.chat.builtin.window
         self.resize(ws.width, ws.height)
+        saved = (
+            Rect(x=ws.x, y=ws.y, width=ws.width, height=ws.height)
+            if ws.x is not None and ws.y is not None
+            else None
+        )
         if self._placement is not None:
-            saved = (
-                Rect(x=ws.x, y=ws.y, width=ws.width, height=ws.height)
-                if ws.x is not None and ws.y is not None
-                else None
-            )
             self._placement.register_window(PLACEMENT_ROLE_CHAT, self.windowTitle(), saved)
-        elif ws.x is not None and ws.y is not None:
-            self.move(ws.x, ws.y)
+        if saved is not None and not self._kwin_places_windows():
+            self._restore_position_with_qt(saved.x, saved.y)
 
         # Menu bar
         self._setup_menu_bar()
@@ -720,6 +766,27 @@ class ChatWindow(QMainWindow):
 
         # Apply theme styling (sets tab colors from theme)
         self.apply_theme()
+
+    def _kwin_places_windows(self) -> bool:
+        """Whether window position is KWin's job in this session.
+
+        The app always hands over a placement object; it only does anything
+        when KWin's scripting interface is on the session bus.
+        """
+        return self._placement is not None and self._placement.available
+
+    def _restore_position_with_qt(self, x: int, y: int) -> None:
+        """Move to a saved position, if it is still on a connected screen.
+
+        Only for sessions without KWin placement, where move() works and
+        pos() is real. Both are frame positions, so what is saved from pos()
+        round-trips through move(); nothing here touches KWin's frame rect or
+        the window size. The same check the main window makes.
+        """
+        for screen in QGuiApplication.screens():
+            if screen.availableGeometry().contains(x + 50, y + 50):
+                self.move(x, y)
+                return
 
     def _setup_status_bar(self) -> None:
         """Set up the status bar metrics panel."""
@@ -750,8 +817,8 @@ class ChatWindow(QMainWindow):
 
         chat_menu.addSeparator()
 
-        # Settings action
-        settings_action = chat_menu.addAction("Settings...")
+        # The dialog the main window calls Preferences, on its Chat tab
+        settings_action = chat_menu.addAction("Preferences...")
         settings_action.setShortcut("Ctrl+,")
         settings_action.triggered.connect(self.chat_settings_requested.emit)
 
@@ -769,6 +836,22 @@ class ChatWindow(QMainWindow):
         """Refresh tab colors from current theme (call after prefs change)."""
         theme = get_theme()
         self._tab_widget.setTabColors(theme.chat_tab_active, theme.chat_tab_inactive)
+        # Preferences applies its changes by calling the update_* methods, not
+        # through a widget's settings_changed signal, and font size, line
+        # spacing, timestamps, badges and the deleted-message style all change
+        # row heights. This is the one update_* call only Preferences makes.
+        self.relayout_all()
+
+    def relayout_all(self) -> None:
+        """Recompute message row heights in every chat, popped-out ones included.
+
+        The chats share one settings object, so a change made in one of them
+        (or in Preferences) changes how all of them must be laid out. A view
+        that is not visible only marks its layout dirty and does the work when
+        it is next shown, so this stays cheap with many tabs open.
+        """
+        for widget in self._widgets.values():
+            widget.invalidate_message_layout()  # type: ignore[attr-defined]
 
     def apply_theme(self) -> None:
         """Apply the current theme to the chat window."""
@@ -916,6 +999,17 @@ class ChatWindow(QMainWindow):
             # Focus existing tab and update livestream data (e.g., title may have changed)
             widget = self._widgets[channel_key]
             widget.update_livestream(livestream)  # type: ignore[attr-defined]
+            popout = self._popout_windows.get(channel_key)
+            if popout is not None:
+                # The chat lives in its own window. Bring that forward rather
+                # than showing this window, which may have no tabs at all.
+                if popout.isMinimized():
+                    popout.showNormal()
+                else:
+                    popout.show()
+                popout.raise_()
+                popout.activateWindow()
+                return
             idx = self._tab_widget.indexOf(widget)
             if idx >= 0:
                 self._tab_widget.setCurrentIndex(idx)
@@ -995,8 +1089,8 @@ class ChatWindow(QMainWindow):
         """Create a native ChatWidget for Twitch/Kick chat."""
         if livestream.channel.platform == StreamPlatform.KICK:
             authenticated = bool(self.settings.kick.access_token)
-        elif livestream.channel.platform == StreamPlatform.CHATURBATE:
-            authenticated = bool(self.settings.chaturbate.login_name)
+        elif livestream.channel.platform in (StreamPlatform.YOUTUBE, StreamPlatform.CHATURBATE):
+            authenticated = web_login_state(livestream.channel.platform)
         else:
             authenticated = bool(self.settings.twitch.access_token)
         widget = ChatWidget(
@@ -1013,6 +1107,8 @@ class ChatWindow(QMainWindow):
         widget.settings_changed.connect(self._on_settings_changed)
         widget.whisper_requested.connect(self._on_whisper_request_from_chat)
         widget.always_on_top_changed.connect(self._on_always_on_top_changed)
+        widget.login_requested.connect(self._on_login_requested)
+        widget.reconnect_requested.connect(self._on_reconnect_requested)
 
         # Set shared image store and emote map on the widget
         widget.set_image_store(self.chat_manager.emote_cache)
@@ -1219,21 +1315,17 @@ class ChatWindow(QMainWindow):
         )
 
     def _on_font_size_changed(self, new_size: int) -> None:
-        """Persist font size change and relayout active widget."""
+        """Persist font size change and relayout every chat."""
         self.settings.chat.builtin.font_size = new_size
         self.settings.save()
-        # Only relayout active widget - others will update when activated
-        current_widget = self._tab_widget.currentWidget()
-        if isinstance(current_widget, ChatWidget):
-            current_widget._delegate.invalidate_size_cache()
-            current_widget._model.layoutChanged.emit()
+        # Every chat, not just the current tab: the change may have come from
+        # a popped-out window, and nothing relayouts a tab when it is activated.
+        self.relayout_all()
 
     def _zoom_in(self) -> None:
         """Increase chat font size."""
         current = self.settings.chat.builtin.font_size
         if current == 0:
-            from PySide6.QtWidgets import QApplication
-
             current = QApplication.font().pointSize()
         new_size = min(30, current + 1)
         self._on_font_size_changed(new_size)
@@ -1242,24 +1334,20 @@ class ChatWindow(QMainWindow):
         """Decrease chat font size."""
         current = self.settings.chat.builtin.font_size
         if current == 0:
-            from PySide6.QtWidgets import QApplication
-
             current = QApplication.font().pointSize()
         new_size = max(4, current - 1)
         self._on_font_size_changed(new_size)
 
     def _on_settings_changed(self) -> None:
-        """Persist chat setting toggles and relayout active widget."""
+        """Persist chat setting toggles and relayout every chat."""
         self.settings.save()
         self.chat_manager.on_emote_settings_changed()
         # Update banner visibility on all widgets (shared settings object)
         for widget in self._widgets.values():
             widget.update_banner_settings()  # type: ignore[attr-defined]
-        # Only relayout the active widget to avoid lockups
-        # Other widgets will be relayouted when they become active
-        current_widget = self._tab_widget.currentWidget()
-        if isinstance(current_widget, ChatWidget):
-            current_widget._model.layoutChanged.emit()
+        # Timestamps, badges and emotes change row heights in every chat that
+        # shares these settings, including other tabs and popped-out windows.
+        self.relayout_all()
 
     def _on_tab_changed(self, index: int) -> None:
         """Handle tab change - refresh emote map for newly active tab."""
@@ -1286,6 +1374,10 @@ class ChatWindow(QMainWindow):
             channel_key = widget.channel_key
             self._widgets.pop(channel_key, None)
             self._tab_widget.removeTab(index)
+            # Same teardown as _on_chat_closed: let the widget stop its
+            # background workers before it is destroyed.
+            if hasattr(widget, "cleanup"):
+                widget.cleanup()
             widget.deleteLater()
             if self._tab_widget.count() == 0 and not self._popout_windows:
                 self.save_window_state()
@@ -1296,17 +1388,54 @@ class ChatWindow(QMainWindow):
 
     def _on_tab_context_menu(self, index: int, global_pos: QPoint) -> None:
         """Show context menu on tab bar right-click."""
-        from PySide6.QtWidgets import QMenu
+        menu = self._build_tab_context_menu(index)
+        if menu is None:
+            return
+        menu.exec(global_pos)
+        menu.deleteLater()  # built anew for every click
 
+    def _build_tab_context_menu(self, index: int) -> QMenu | None:
+        """The right-click menu of the tab at ``index``, or None if there is none."""
         widget = self._tab_widget.widget(index)
         if not widget or not hasattr(widget, "channel_key"):
-            return
+            return None
 
         menu = QMenu(self)
         popout_action = menu.addAction("Pop Out")
         ch_key = widget.channel_key
         popout_action.triggered.connect(lambda: self._on_popout_requested(ch_key))
-        menu.exec(global_pos)
+        # The same as the tab's x button. The menu is modal, so the tab is
+        # still where it was when the action fires.
+        close_action = menu.addAction("Close Tab")
+        close_action.triggered.connect(lambda: self._on_tab_close(index))
+        return menu
+
+    def _on_login_requested(self) -> None:
+        """A chat's "Log in..." link was clicked: open Preferences > Accounts."""
+        # Not from inside the click. The dialog runs its own event loop, and
+        # the label that was clicked should be done with the click by then.
+        QTimer.singleShot(0, self, self._show_accounts_preferences)
+
+    def _show_accounts_preferences(self) -> None:
+        """Open the Preferences dialog on its Accounts tab.
+
+        The Chat menu's "Preferences..." reaches the dialog through
+        chat_settings_requested, which the application connects to the main
+        window and which always lands on the Chat tab. The main window can
+        open the dialog on any tab, so it is asked directly.
+        """
+        main_window = getattr(QApplication.instance(), "main_window", None)
+        show_preferences = getattr(main_window, "show_preferences_dialog", None)
+        if callable(show_preferences):
+            show_preferences(initial_tab=PREFERENCES_ACCOUNTS_TAB)
+        else:
+            # No main window to ask (never the case in the running app):
+            # Preferences still opens, on the Chat tab.
+            self.chat_settings_requested.emit()
+
+    def _on_reconnect_requested(self, channel_key: str) -> None:
+        """A chat's "Reconnect" button was clicked."""
+        self.chat_manager.reconnect_chat(channel_key)
 
     def _on_auth_state_changed(self, _authenticated: bool) -> None:
         """Update all widgets when auth state changes (platform-aware)."""
@@ -1325,10 +1454,8 @@ class ChatWindow(QMainWindow):
             platform = ls.channel.platform
             if platform == StreamPlatform.KICK:
                 auth = bool(self.settings.kick.access_token)
-            elif platform == StreamPlatform.YOUTUBE:
-                auth = bool(self.settings.youtube.cookies)
-            elif platform == StreamPlatform.CHATURBATE:
-                auth = bool(self.settings.chaturbate.login_name)
+            elif platform in (StreamPlatform.YOUTUBE, StreamPlatform.CHATURBATE):
+                auth = web_login_state(platform)
             else:
                 auth = bool(self.settings.twitch.access_token)
             widget.set_authenticated(auth)  # type: ignore[attr-defined]
@@ -1388,16 +1515,23 @@ class ChatWindow(QMainWindow):
 
         dm_key = f"twitch:__dm__{partner_name.lower()}"
 
-        # Create DM tab if it doesn't exist (history is loaded from disk)
+        # Create DM tab if it doesn't exist (history is loaded from disk).
+        # Only a whisper we sent may switch to the new tab. One that arrives
+        # from someone else opens in the background and flashes: switching
+        # took keyboard focus from whatever the user was typing in another
+        # tab, and the keystrokes that followed were lost.
         tab_just_created = dm_key not in self._widgets
         if tab_just_created:
-            self._create_dm_tab(dm_key, partner_name, partner_id)
+            self._create_dm_tab(
+                dm_key, partner_name, partner_id, activate=bool(message.whisper_target)
+            )
 
-        # Add the message — but skip if the tab was just created, since
-        # _create_dm_tab already loaded history which includes this message.
         widget = self._widgets.get(dm_key)
-        if widget and not tab_just_created:
-            widget.add_messages([message])  # type: ignore[attr-defined]
+        if widget:
+            # Add the message — but skip if the tab was just created, since
+            # _create_dm_tab already loaded history which includes this message.
+            if not tab_just_created:
+                widget.add_messages([message])  # type: ignore[attr-defined]
 
             # Flash tab if not current
             idx = self._tab_widget.indexOf(widget)
@@ -1408,8 +1542,10 @@ class ChatWindow(QMainWindow):
         self.show()
         self.raise_()
 
-    def _create_dm_tab(self, dm_key: str, partner_name: str, partner_id: str) -> None:
-        """Create a new DM/whisper tab."""
+    def _create_dm_tab(
+        self, dm_key: str, partner_name: str, partner_id: str, activate: bool = True
+    ) -> None:
+        """Create a new DM/whisper tab, switching to it unless activate is False."""
         # Create a minimal ChatWidget for DMs
         # We use a fake Livestream-like setup — DM tabs don't have a real livestream
         widget = ChatWidget(
@@ -1424,6 +1560,11 @@ class ChatWindow(QMainWindow):
         )
         widget.message_sent.connect(self._on_dm_message_sent)
         widget.whisper_requested.connect(self._on_whisper_request_from_chat)
+        widget.login_requested.connect(self._on_login_requested)
+        # A whisper tab shares the chat settings too: zooming or toggling a
+        # display option in it must be saved and must relayout the other chats.
+        widget.font_size_changed.connect(self._on_font_size_changed)
+        widget.settings_changed.connect(self._on_settings_changed)
 
         # Set shared image store and emote map
         widget.set_image_store(self.chat_manager.emote_cache)
@@ -1439,11 +1580,11 @@ class ChatWindow(QMainWindow):
 
         self._widgets[dm_key] = widget
 
-        # Add tab with a distinct DM icon (purple dot + "DM:" prefix)
+        # Add tab with a distinct icon (purple dot) and a "Whisper:" prefix,
+        # the word every other control uses for it.
         dm_color = QColor("#9146ff")  # Twitch purple
         icon = _create_dot_icon(dm_color)
-        idx = self._tab_widget.addTab(widget, icon, f"DM: {partner_name}")
-        self._tab_widget.setCurrentIndex(idx)
+        self._tab_widget.addTab(widget, icon, f"Whisper: {partner_name}", activate=activate)
 
     def open_dm_tab(self, partner_name: str, partner_id: str) -> None:
         """Open or focus a DM tab for a user (called from context menu)."""
@@ -1541,10 +1682,10 @@ class ChatWindow(QMainWindow):
                 widget._dm_partner_id = user_id
                 self.chat_manager.send_whisper(user_id, username, text)
             else:
-                widget.show_error(f"Could not find Twitch user '{username}'")
+                widget.show_error(f"Whisper not sent: there is no Twitch user named '{username}'.")
 
         def on_error(err: str) -> None:
-            widget.show_error(f"Failed to resolve user: {err}")
+            widget.show_error(f"Whisper not sent: could not look up '{username}' ({err}).")
 
         worker.resolved.connect(on_resolved)
         worker.error.connect(on_error)
@@ -1557,6 +1698,10 @@ class ChatWindow(QMainWindow):
     def _show_new_whisper_dialog(self) -> None:
         """Show a dialog to start a new whisper conversation."""
         if not self.settings.twitch.access_token:
+            # Whispers are sent and received with the Twitch login. Doing
+            # nothing here left the menu item and Ctrl+W looking broken.
+            if self._ask_to_log_in_for_whispers():
+                self._show_accounts_preferences()
             return
 
         # Collect known usernames from all chat widgets for autocomplete
@@ -1581,6 +1726,19 @@ class ChatWindow(QMainWindow):
                     username = name  # Use proper casing
                     break
             self.open_dm_tab(username, user_id)
+
+    def _ask_to_log_in_for_whispers(self) -> bool:
+        """Say that whispers need a Twitch login. True if the user wants to log in."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("New Whisper")
+        box.setText("Whispers need a Twitch login.")
+        box.setInformativeText("Log in to Twitch in Preferences > Accounts, then try again.")
+        log_in = box.addButton("Open Preferences...", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(log_in)
+        box.exec()
+        return box.clickedButton() is log_in
 
     def _on_tab_detach(self, index: int, global_pos: QPoint) -> None:
         """Handle tab dragged outside the tab bar — pop it out."""
@@ -1627,6 +1785,12 @@ class ChatWindow(QMainWindow):
             else:
                 apply_always_on_top_qt(popout, True)
 
+        # Popping out the last tab leaves nothing to show in this window.
+        if self._tab_widget.count() == 0:
+            self.save_window_state()
+            self.hide()
+            self.window_hidden.emit()
+
     def _on_popin_requested(self, channel_key: str) -> None:
         """Re-dock a popped-out chat widget."""
         popout = self._popout_windows.pop(channel_key, None)
@@ -1667,15 +1831,34 @@ class ChatWindow(QMainWindow):
         Wayland reports (0, 0) to self.pos().
         """
         ws = self.settings.chat.builtin.window
-        ws.width = self.width()
-        ws.height = self.height()
+        # A maximized or full-screen window reports the screen's size and
+        # corner, and a minimized one can report a parking position far off
+        # screen (Windows). Keep the last normal geometry in those states.
+        normal_size = not (self.isMaximized() or self.isFullScreen())
+        if normal_size:
+            ws.width = self.width()
+            ws.height = self.height()
         position = (
             self._placement.position(PLACEMENT_ROLE_CHAT) if self._placement is not None else None
         )
-        if position is None:
+        # pos() means something only while the window is on screen. This also
+        # runs at quit, when the window may be hidden or may never have been
+        # opened (pos() is then (0, 0)); every path that hides it saves first.
+        if position is None and normal_size and self.isVisible() and not self.isMinimized():
             pos = self.pos()
             position = (pos.x(), pos.y())
-        ws.x, ws.y = position
+        if position is not None:
+            ws.x, ws.y = position
+
+    def close_all(self) -> None:
+        """Close every chat, popped-out ones included (for quitting the app).
+
+        closeEvent() deliberately leaves popped-out chats open. On quit that
+        leaves a popped-out YouTube or Chaturbate chat on screen and the
+        process running, because nothing else closes a web chat's window.
+        """
+        for key in list(self._widgets.keys()):
+            self.close_chat(key)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         """Disconnect tabbed chats and hide. Popouts stay connected."""

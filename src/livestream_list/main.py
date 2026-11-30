@@ -3,6 +3,7 @@
 
 import argparse
 import faulthandler
+import io
 import logging
 import sys
 from logging.handlers import RotatingFileHandler
@@ -49,31 +50,101 @@ def configure_file_logging(enabled: bool, log_directory: str, log_level: str) ->
         root.setLevel(logging.INFO)
         return
 
-    # Resolve log directory
-    if log_directory:
-        log_dir = Path(log_directory)
-    else:
-        from livestream_list.core.settings import get_data_dir
+    level = getattr(logging, str(log_level).upper(), logging.INFO)
+    if not isinstance(level, int):
+        level = logging.INFO
 
-        log_dir = get_data_dir() / "logs"
+    # A custom directory can stop existing (an unmounted drive, a path that
+    # came from another machine). That must cost the log file, not the app:
+    # fall back to the default location, then to no file logging at all.
+    file_handler: RotatingFileHandler | None = None
+    failures: list[str] = []
+    for log_dir in _log_directory_candidates(log_directory, failures):
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            file_handler = _PrivateRotatingFileHandler(
+                log_dir / "livestream-list-qt.log",
+                maxBytes=10 * 1024 * 1024,  # 10 MB
+                backupCount=2,
+                encoding="utf-8",
+            )
+            break
+        except OSError as e:
+            failures.append(f"{log_dir} ({e})")
 
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / "livestream-list-qt.log"
+    if file_handler is None:
+        root.setLevel(logging.INFO)
+        logging.warning("File logging is off: could not write to %s", "; ".join(failures))
+        return
 
-    level = getattr(logging, log_level.upper(), logging.INFO)
-
-    handler = RotatingFileHandler(
-        log_path,
-        maxBytes=10 * 1024 * 1024,  # 10 MB
-        backupCount=2,
-        encoding="utf-8",
+    file_handler.setLevel(level)
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
     )
-    handler.setLevel(level)
-    handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
-    root.addHandler(handler)
+    root.addHandler(file_handler)
 
     # Set root level to minimum of INFO (console) and file level
     root.setLevel(min(level, logging.INFO))
+
+    if failures:
+        logging.warning(
+            "Could not write the log to %s; using %s instead",
+            "; ".join(failures),
+            file_handler.baseFilename,
+        )
+
+
+class _PrivateRotatingFileHandler(RotatingFileHandler):
+    """A rotating log file only its owner can read.
+
+    The log holds chat text, channel names and the commands the app runs, and
+    users are asked to attach it to bug reports; other local accounts should
+    not be able to read it. Rotated copies keep the mode of the file they
+    were renamed from.
+    """
+
+    def _open(self) -> io.TextIOWrapper:
+        stream = super()._open()
+        from livestream_list.core.credential_store import secure_file_permissions
+
+        secure_file_permissions(self.baseFilename)
+        return stream
+
+
+def _log_directory_candidates(log_directory: str, failures: list[str]) -> list[Path]:
+    """The directories to try for the log file, in order: the custom one, then the default."""
+    candidates: list[Path] = []
+    if log_directory:
+        candidates.append(Path(log_directory))
+    try:
+        from livestream_list.core import settings
+
+        candidates.append(settings.get_data_dir() / "logs")
+    except OSError as e:
+        failures.append(f"the default log directory ({e})")
+    return candidates
+
+
+def _log_settings_problems_to_file() -> None:
+    """Repeat what went wrong loading settings into the log file.
+
+    Settings are loaded before file logging exists (they say where the log
+    goes), so the original message only reached the console.
+    """
+    from livestream_list.core.settings import LOAD_PROBLEMS
+
+    for problem in LOAD_PROBLEMS:
+        record = logging.makeLogRecord(
+            {
+                "name": "livestream_list.core.settings",
+                "levelno": logging.ERROR,
+                "levelname": "ERROR",
+                "msg": problem,
+            }
+        )
+        for handler in logging.getLogger().handlers:
+            if isinstance(handler, RotatingFileHandler):
+                handler.handle(record)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -106,6 +177,7 @@ def main() -> int:
             log_directory=settings.logging.log_directory,
             log_level=settings.logging.log_level,
         )
+        _log_settings_problems_to_file()
 
         from livestream_list.gui.app import run
 

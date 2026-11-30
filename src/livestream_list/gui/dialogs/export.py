@@ -40,7 +40,9 @@ class ExportDialog(QDialog):
         layout.addWidget(info_label)
 
         # Options
-        self.include_settings_cb = QCheckBox("Include settings")
+        self.include_settings_cb = QCheckBox(
+            "Include settings (login tokens and cookies are never exported)"
+        )
         self.include_settings_cb.setChecked(True)
         layout.addWidget(self.include_settings_cb)
 
@@ -118,4 +120,9 @@ class ExportDialog(QDialog):
             QMessageBox.information(parent_widget, "Export Complete", f"Exported to {file_path}")
 
         except Exception as e:
-            QMessageBox.critical(self, "Export Error", f"Failed to export: {e}")
+            QMessageBox.critical(
+                self,
+                "Export Error",
+                f"The export file could not be written. Check that the folder exists "
+                f"and that you may write to it.\n\n({e})",
+            )
