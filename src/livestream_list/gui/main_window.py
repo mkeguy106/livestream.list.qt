@@ -1633,13 +1633,7 @@ class MainWindow(QMainWindow):
         name = livestream.channel.display_name or livestream.channel.channel_id
         stream_key = livestream.stream_key
 
-        if not livestream.live:
-            # Nothing to hand to a player; streamlink would start, find no
-            # stream and exit, which looked like "Playing" then "Playback ended".
-            if self._initial_check_complete:
-                self.set_status(f"{name} is offline. Press F5 to check again.")
-            else:
-                self.set_status(f"Still checking whether {name} is live...")
+        if not livestream.live and not self._confirm_play_offline(livestream, name):
             return
 
         # Are the programs this needs there at all? Cheap, and the launcher
@@ -1701,6 +1695,38 @@ class MainWindow(QMainWindow):
             and self.app.chat_manager
         ):
             self.app.open_builtin_chat(livestream)
+
+    def _confirm_play_offline(self, livestream: Livestream, name: str) -> bool:
+        """Ask before playing a channel the list shows as offline.
+
+        Launching one silently looked like "Playing" then "Playback ended"
+        when the channel really was offline. But the list can be behind (the
+        channel went live since the last refresh) or wrong (a status lookup
+        that is failing), so playing must stay possible.
+        """
+        if not self._initial_check_complete:
+            text = f"The list has not finished checking whether {name} is live."
+            declined = f"Still checking whether {name} is live..."
+        elif livestream.error_message:
+            text = (
+                f"The last check of {name} failed, so it is shown as offline "
+                "whether or not it is live."
+            )
+            declined = f"{name} could not be checked. Press F5 to check again."
+        else:
+            text = f"{name} was offline when the list was last refreshed."
+            declined = f"{name} is offline. Press F5 to check again."
+        answer = ask(
+            self,
+            "Channel Shown as Offline",
+            f"{text}\n\nIf it has gone live since, you can try to play it anyway.",
+            ["Play Anyway", "Cancel"],
+            default="Play Anyway",
+        )
+        if answer == "Play Anyway":
+            return True
+        self.set_status(declined)
+        return False
 
     def _on_stream_launched(self, display_name: str) -> None:
         """Handle stream process started (called via signal from background thread)."""
@@ -1897,8 +1923,6 @@ class MainWindow(QMainWindow):
             stop_action.triggered.connect(lambda: self._on_stop_stream(stream_key))
         else:
             play_action = menu.addAction("Play")
-            # An offline channel is not launched, so do not offer it
-            play_action.setEnabled(livestream.live)
             play_action.triggered.connect(lambda: self._on_play_stream(livestream))
 
         chat_action = menu.addAction("Open Chat")

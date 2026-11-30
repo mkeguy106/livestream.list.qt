@@ -143,7 +143,7 @@ def test_failed_launch_is_reported_on_the_gui_thread(boxes, monkeypatch):
     assert threads == [True]
 
 
-def test_offline_channel_is_not_launched(boxes):
+def test_offline_channel_is_not_launched_without_asking(boxes):
     app = make_app(live=())
     window = show(app)
 
@@ -152,7 +152,35 @@ def test_offline_channel_is_not_launched(boxes):
 
     assert app.streamlink.launched == []
     assert window.status_label.text().startswith("Chan0 is offline")
-    assert boxes.shown == []
+    assert [box.title for box in boxes.shown] == ["Channel Shown as Offline"]
+    assert boxes.last.buttons == ["Play Anyway", "Cancel"]
+    assert "was offline when the list was last refreshed" in boxes.last.text
+
+
+def test_offline_channel_can_be_played_anyway(boxes):
+    # The list can be behind or wrong (a status lookup that is failing);
+    # that must not take playback away.
+    app = make_app(live=())
+    app.streamlink.process = FakeProcess()
+    window = show(app)
+    boxes.answers = ["Play Anyway"]
+
+    window.play_stream(live(app))
+    pump_until(lambda: app.streamlink.launched)
+
+    assert len(app.streamlink.launched) == 1
+
+
+def test_channel_whose_check_failed_says_so_before_playing(boxes):
+    app = make_app(live=())
+    live(app).error_message = "HTTP 400"
+    window = show(app)
+
+    window.play_stream(live(app))
+
+    assert "The last check of Chan0 failed" in boxes.last.text
+    assert window.status_label.text().startswith("Chan0 could not be checked")
+    assert app.streamlink.launched == []
 
 
 def test_offline_before_the_first_check_does_not_claim_to_know(boxes):
@@ -163,6 +191,7 @@ def test_offline_before_the_first_check_does_not_claim_to_know(boxes):
     window.play_stream(live(app))
 
     assert app.streamlink.launched == []
+    assert "has not finished checking" in boxes.last.text
     assert "offline" not in window.status_label.text()
     assert "checking" in window.status_label.text().lower()
 
@@ -583,14 +612,15 @@ def test_context_menu_wording():
     ]
 
 
-def test_context_menu_does_not_offer_to_play_an_offline_channel():
+def test_context_menu_still_offers_to_play_a_channel_shown_as_offline():
+    # It asks first (see the playing tests); the list may simply be behind.
     app = make_app(live=())
     window = show(app)
 
     menu = context_menu(window, live(app))
 
     play = next(a for a in menu.actions() if a.text() == "Play")
-    assert not play.isEnabled()
+    assert play.isEnabled()
 
 
 def test_context_menu_moves_one_channel_to_the_trash(boxes):

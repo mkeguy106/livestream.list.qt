@@ -508,7 +508,7 @@ class StreamRowDelegate(QStyledItemDelegate):
                 # Play triangle
                 self._draw_button(painter, btn_rect, "\u25b6", is_selected)
             else:
-                # Nothing to play: an offline channel is not launched
+                # Shown as offline: playing it asks first, so the button is muted
                 self._draw_button(painter, btn_rect, "\u25b6", is_selected, self._text_muted)
 
         # === TITLE ROW (DEFAULT style only) ===
@@ -772,7 +772,7 @@ class StreamRowDelegate(QStyledItemDelegate):
             if is_playing:
                 return "Stop playback"
             if not livestream.live:
-                return "Channel is offline: nothing to play"
+                return "Shown as offline: playing asks first, in case it has just gone live"
             return f"Play in {self._player_name()}"
         if button == "checkbox":
             return "Select this channel"
