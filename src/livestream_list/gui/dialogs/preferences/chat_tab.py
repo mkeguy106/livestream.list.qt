@@ -108,6 +108,8 @@ class ChatTab(QScrollArea):
         self.new_window_cb.setChecked(self.app.settings.chat.new_window)
         self.new_window_cb.stateChanged.connect(self._on_chat_changed)
         client_layout.addRow(self.new_window_cb)
+        self.browser_combo.currentIndexChanged.connect(self._update_new_window_state)
+        self._update_new_window_state()
 
         layout.addWidget(client_group)
 
@@ -518,6 +520,17 @@ class ChatTab(QScrollArea):
         return user_key.startswith(platform_filter + ":")
 
     # --- Callbacks ---
+
+    def _update_new_window_state(self) -> None:
+        """A new window can only be asked of a browser that was named."""
+        named = self.browser_combo.currentData() != "default"
+        self.new_window_cb.setEnabled(named)
+        self.new_window_cb.setToolTip(
+            "Open chat in a browser window of its own instead of a tab"
+            if named
+            else "The system default browser opens chat wherever it chooses. "
+            "Pick a specific browser above to open chat in a window of its own."
+        )
 
     def _on_chat_client_changed(self, index: int) -> None:
         """Handle chat client type change."""

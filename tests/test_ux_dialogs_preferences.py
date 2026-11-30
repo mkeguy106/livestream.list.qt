@@ -540,6 +540,22 @@ def test_long_arguments_show_their_start(prefs: PreferencesDialog) -> None:
     assert tab.sl_args_edit.cursorPosition() == 0
 
 
+def test_new_window_option_is_only_offered_for_a_named_browser(
+    prefs: PreferencesDialog, app: FakeApp
+) -> None:
+    # The system default browser is opened with a bare address: there is no
+    # way to ask it for a new window, so the option did nothing.
+    tab = prefs.chat_tab
+    combo = tab.browser_combo
+
+    combo.setCurrentIndex(combo.findData("default"))
+    assert not tab.new_window_cb.isEnabled()
+    assert "Pick a specific browser" in tab.new_window_cb.toolTip()
+
+    combo.setCurrentIndex(combo.findData("firefox"))
+    assert tab.new_window_cb.isEnabled()
+
+
 def test_turning_the_turbo_option_on_looks_for_the_cookie_now(
     prefs: PreferencesDialog, app: FakeApp
 ) -> None:
