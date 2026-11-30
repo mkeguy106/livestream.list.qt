@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -21,6 +22,16 @@ from ..models import ChatBadge, ChatEmote, ChatMessage, ChatUser, ModerationEven
 from .base import WS_CLOSE_TIMEOUT, BaseChatConnection
 
 logger = logging.getLogger(__name__)
+
+# Held while one connection refreshes the Kick token (see _refresh_auth_token).
+# A threading lock, taken without blocking: the connections run on different
+# threads, each with its own event loop.
+_REFRESH_GUARD = threading.Lock()
+# The access token the last refresh produced and when (time.monotonic()), so
+# a connection that was waiting for the guard can tell "someone has just
+# refreshed it" from "the stored token is merely different from mine".
+_last_refresh: tuple[str, float] = ("", 0.0)
+_REFRESH_REUSE_SECONDS = 60.0
 
 # Kick uses Pusher for WebSocket chat. Kick rotates the Pusher app key (it did
 # in October 2026, and Pusher then rejects the old key with error 4001), so the
@@ -331,10 +342,35 @@ class KickChatConnection(BaseChatConnection):
             return False
 
     async def _refresh_auth_token(self) -> bool:
-        """Refresh the OAuth access token using the refresh token."""
+        """Refresh the OAuth access token using the refresh token.
+
+        One refresh at a time across every Kick connection. Each has its own
+        thread, and after a long sleep they all find the token expired
+        together. Kick replaces the refresh token on use, so only the first
+        of several posts of the same one can succeed; the others take the
+        token that one stored.
+        """
         if not self._kick_settings or not self._kick_settings.refresh_token:
             logger.warning("No refresh token available for Kick")
             return False
+
+        while not _REFRESH_GUARD.acquire(blocking=False):
+            await asyncio.sleep(0.05)
+        try:
+            token, at = _last_refresh
+            current = self._kick_settings.access_token
+            fresh = time.monotonic() - at < _REFRESH_REUSE_SECONDS
+            if token and fresh and current == token and current != self._auth_token:
+                # Another connection has just refreshed it: use that one
+                self._auth_token = current
+                return True
+            return await self._post_token_refresh()
+        finally:
+            _REFRESH_GUARD.release()
+
+    async def _post_token_refresh(self) -> bool:
+        """Ask Kick for a new access token. Call with ``_REFRESH_GUARD`` held."""
+        assert self._kick_settings is not None
 
         from ..auth.kick_auth import DEFAULT_KICK_CLIENT_ID, DEFAULT_KICK_CLIENT_SECRET
 
@@ -366,8 +402,10 @@ class KickChatConnection(BaseChatConnection):
                     return False
 
                 # Update local token and persist to settings
+                global _last_refresh
                 self._auth_token = new_token
                 self._kick_settings.access_token = new_token
+                _last_refresh = (new_token, time.monotonic())
                 new_refresh = token_data.get("refresh_token")
                 if new_refresh:
                     self._kick_settings.refresh_token = new_refresh

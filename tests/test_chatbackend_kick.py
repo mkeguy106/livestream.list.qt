@@ -148,6 +148,8 @@ class FakeKick:
 def kick(monkeypatch: pytest.MonkeyPatch) -> FakeKick:
     fake = FakeKick()
     monkeypatch.setattr(kick_mod.aiohttp, "ClientSession", fake)
+    # What the last refresh produced is remembered per process, not per test
+    monkeypatch.setattr(kick_mod, "_last_refresh", ("", 0.0))
     return fake
 
 
@@ -335,6 +337,36 @@ async def test_token_refreshed_by_a_send_is_saved(kick):
 
     assert settings.refresh_token == "refresh-2"
     assert saves == [True]
+
+
+async def test_connections_that_expire_together_refresh_the_token_once(kick):
+    # Kick replaces the refresh token when it is used. Several chats waking
+    # from a long sleep each posted the same one; only the first can succeed.
+    settings = _settings(access_token="expired")
+    conns = [KickChatConnection(settings) for _ in range(3)]
+    for conn in conns:
+        conn._session = kick  # type: ignore[assignment]
+
+    results = await asyncio.gather(*(conn._refresh_auth_token() for conn in conns))
+
+    assert results == [True, True, True]
+    assert len(kick.bodies(TOKEN_URL)) == 1
+    assert [conn._auth_token for conn in conns] == ["access-2"] * 3
+    assert settings.refresh_token == "refresh-2"
+
+
+async def test_a_token_that_is_merely_different_is_not_taken_for_a_fresh_one(kick):
+    # The stored token differs from this connection's, but nobody has just
+    # refreshed it: it may be as dead as ours, so ask Kick.
+    settings = _settings(access_token="stored-long-ago")
+    conn = KickChatConnection(settings)
+    conn._auth_token = "even-older"
+    conn._session = kick  # type: ignore[assignment]
+
+    assert await conn._refresh_auth_token() is True
+
+    assert len(kick.bodies(TOKEN_URL)) == 1
+    assert conn._auth_token == "access-2"
 
 
 async def test_mention_name_survives_a_failed_lookup(kick):
