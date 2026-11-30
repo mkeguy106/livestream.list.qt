@@ -175,6 +175,7 @@ class ThemeEditorWidget(QWidget):
                 # Connect signals
                 edit.textChanged.connect(lambda t, s=swatch: self._update_swatch(s, t))
                 edit.editingFinished.connect(self._on_color_changed)
+                edit.textEdited.connect(self._on_color_typed)
                 fn = field_name  # capture for lambda
                 # Outline a value that is not a colour, and keep the outline's
                 # colour right when the theme under it changes.
@@ -471,6 +472,19 @@ class ThemeEditorWidget(QWidget):
         # Live preview
         self._apply_theme_live(self._editing_data)
         self._update_unsaved_state()
+
+    def _on_color_typed(self) -> None:
+        """Offer Save and Discard as soon as a colour is being typed.
+
+        A colour field reports its value when the focus leaves it, and a
+        click on a disabled button does not move the focus. With Save
+        disabled until then, typing a colour and clicking Save did nothing.
+        The real state is worked out when the field is left.
+        """
+        if self._loading or self._editing_data is None or self._editing_data.builtin:
+            return
+        self._save_btn.setEnabled(True)
+        self._discard_btn.setEnabled(True)
 
     def _apply_theme_live(self, td: ThemeData) -> None:
         """Apply a theme for live preview."""

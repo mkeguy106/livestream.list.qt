@@ -209,6 +209,29 @@ def test_an_edit_is_marked_unsaved_until_it_is_saved(editor: ThemeEditorWidget) 
     assert load_theme_file(get_themes_dir() / "mine.json").colors["accent"] == "#ff8800"
 
 
+def test_typing_a_colour_and_clicking_save_saves_it(editor: ThemeEditorWidget) -> None:
+    # Save was disabled until the field was left, and a click on a disabled
+    # button does not move the focus, so the click did nothing at all.
+    from PySide6.QtTest import QTest
+
+    from livestream_list.core.theme_data import get_themes_dir
+
+    td = _custom_theme()
+    _open_theme(editor, td)
+    editor.activateWindow()
+    assert QTest.qWaitForWindowActive(editor, 2000)
+    field = editor._color_edits["accent"]
+    field.setFocus()
+    field.selectAll()
+
+    QTest.keyClicks(field, "#123456")
+    assert editor._save_btn.isEnabled() and editor._discard_btn.isEnabled()
+    QTest.mouseClick(editor._save_btn, Qt.MouseButton.LeftButton)
+
+    assert load_theme_file(get_themes_dir() / "mine.json").colors["accent"] == "#123456"
+    assert not editor._save_btn.isEnabled()
+
+
 def test_renaming_counts_as_an_unsaved_change(editor: ThemeEditorWidget) -> None:
     _open_theme(editor, _custom_theme())
 
