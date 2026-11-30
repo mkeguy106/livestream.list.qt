@@ -88,16 +88,23 @@ async def test_error_description_is_escaped_in_the_page(server):
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body
 
 
-async def test_state_mismatch_shows_the_error_page_and_ends_the_wait(server):
-    code, (status, body), took = await _wait_and_request(
-        server.wait_for_code, server, "/redirect?code=abc&state=wrong"
-    )
+async def test_a_reply_with_the_wrong_state_does_not_cancel_the_login(server):
+    # A tab left over from an earlier attempt, or any page poking at the
+    # port, used to end the wait: the login in progress was reported denied.
+    task = asyncio.ensure_future(server.wait_for_code(timeout=WAIT_TIMEOUT))
+    await asyncio.sleep(0.05)
+    loop = asyncio.get_running_loop()
 
+    status, body = await loop.run_in_executor(None, _get, server, "/redirect?code=abc&state=wrong")
     assert status == 400
     assert "Authorization failed: Invalid state parameter" in body
-    assert code is None
-    assert took < 5
-    assert server.error == "Invalid state parameter"
+    await asyncio.sleep(0.1)
+    assert not task.done()
+    assert server.error is None
+
+    path = f"/redirect?code=real&state={server.expected_state}"
+    await loop.run_in_executor(None, _get, server, path)
+    assert await task == "real"
 
 
 async def test_token_is_returned(server):
@@ -108,15 +115,22 @@ async def test_token_is_returned(server):
     assert (token, status, body) == ("tok", 200, "OK")
 
 
-async def test_token_with_the_wrong_state_ends_the_wait_without_a_token(server):
-    token, (status, _), took = await _wait_and_request(
-        server.wait_for_token, server, "/token?access_token=evil&state=wrong"
-    )
+async def test_token_with_the_wrong_state_is_refused_and_the_wait_goes_on(server):
+    task = asyncio.ensure_future(server.wait_for_token(timeout=WAIT_TIMEOUT))
+    await asyncio.sleep(0.05)
+    loop = asyncio.get_running_loop()
 
+    status, _ = await loop.run_in_executor(
+        None, _get, server, "/token?access_token=evil&state=wrong"
+    )
     assert status == 400
-    assert token is None
-    assert took < 5
-    assert server.error == "Invalid state parameter"
+    await asyncio.sleep(0.1)
+    assert not task.done()
+    assert server.error is None
+
+    path = f"/token?access_token=tok&state={server.expected_state}"
+    await loop.run_in_executor(None, _get, server, path)
+    assert await task == "tok"
 
 
 async def test_error_reported_by_the_callback_page_ends_the_wait(server):

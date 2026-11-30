@@ -181,8 +181,8 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
         """Suppress default logging."""
         pass
 
-    def _send_error_page(self, status: int, message: str) -> None:
-        """Serve the "authorization failed" page and end the app's wait."""
+    def _send_error_page(self, status: int, message: str, *, final: bool = True) -> None:
+        """Serve the "authorization failed" page and, if ``final``, end the app's wait."""
         # str.format() cannot fill this template: the braces of its CSS are
         # read as fields and raise KeyError, which used to leave the browser
         # with an empty reply and the app waiting out its whole timeout. The
@@ -192,7 +192,8 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
         self.wfile.write(page.encode())
-        self._report_error(message)
+        if final:
+            self._report_error(message)
 
     def _report_error(self, message: str) -> None:
         if self.server.error_callback:
@@ -217,8 +218,12 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
                 # Authorization code flow (Kick) - code in query param
                 # Validate state parameter to prevent CSRF attacks
                 if self.server.expected_state and state != self.server.expected_state:
+                    # Not ours: a tab left over from an earlier attempt, or a
+                    # page poking at the port. The login in progress carries
+                    # on waiting for its own reply; ending it here let either
+                    # of those cancel a login.
                     logger.warning("OAuth state mismatch - possible CSRF attack")
-                    self._send_error_page(400, "Invalid state parameter")
+                    self._send_error_page(400, "Invalid state parameter", final=False)
                     return
 
                 if self.server.code_callback:
@@ -257,7 +262,7 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/plain")
                 self.end_headers()
                 self.wfile.write(b"Invalid state parameter")
-                self._report_error("Invalid state parameter")
+                # Not ours; keep waiting for the reply that is (see /redirect)
                 return
 
             if token and self.server.token_callback:
