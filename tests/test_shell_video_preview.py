@@ -20,8 +20,12 @@ import pytest
 from PySide6.QtCore import QCoreApplication, Qt
 from PySide6.QtWidgets import QApplication, QWidget
 
-# QtMultimedia is not installed everywhere the tests run
-video_preview = pytest.importorskip("livestream_list.gui.stream_list.video_preview")
+# QtMultimedia is not usable everywhere the tests run: the module can be
+# absent, or present but missing a system library (libpulse on a bare CI
+# runner), which is an ImportError rather than a missing module.
+video_preview = pytest.importorskip(
+    "livestream_list.gui.stream_list.video_preview", exc_type=ImportError
+)
 
 from livestream_list.core.models import Channel, Livestream, StreamPlatform  # noqa: E402
 from livestream_list.core.settings import Settings  # noqa: E402
