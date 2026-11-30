@@ -15,7 +15,7 @@ from livestream_list.api.chaturbate import ChaturbateApiClient
 from livestream_list.api.kick import KickApiClient
 from livestream_list.api.twitch import TwitchApiClient
 from livestream_list.api.youtube import YouTubeApiClient
-from livestream_list.core.models import Channel, StreamPlatform
+from livestream_list.core.models import Channel, Livestream, StreamPlatform
 from livestream_list.core.settings import (
     ChaturbateSettings,
     KickSettings,
@@ -431,6 +431,62 @@ async def test_chaturbate_room_seen_in_the_followed_list_is_not_checked_again(mo
 
     assert results[0].live is False
     assert _room_requests(client, "manual") == []
+
+
+async def test_chaturbate_offline_unfollowed_rooms_are_not_asked_about_every_refresh(monkeypatch):
+    # A list of rooms added by URL used to cost one request per room on every
+    # refresh while signed in.
+    clock = [1000.0]
+    monkeypatch.setattr(chaturbate.time, "monotonic", lambda: clock[0])
+    server = _Chaturbate(followed_online=[], public={"live_one"})
+    client = _cb(server, "sessionid=valid", monkeypatch)
+    channels = [_room("live_one"), _room("quiet_one"), _room("quiet_two")]
+
+    first = await client.get_livestreams(channels)
+    assert [r.live for r in first] == [True, False, False]
+    assert len(_room_requests(client, "quiet_one")) == 1
+
+    client._session.urls.clear()  # type: ignore[union-attr]
+    clock[0] += 60
+    second = await client.get_livestreams(channels)
+
+    assert [r.live for r in second] == [True, False, False]
+    # The live room is still followed closely; the offline ones are left alone.
+    assert len(_room_requests(client, "live_one")) == 1
+    assert _room_requests(client, "quiet_one") == []
+    assert _room_requests(client, "quiet_two") == []
+
+    # Within the recheck window each is asked again, and a room that has
+    # come online since is found.
+    server.public = {"live_one", "quiet_two"}
+    client._session.urls.clear()  # type: ignore[union-attr]
+    clock[0] += chaturbate.UNFOLLOWED_RECHECK_SECONDS
+    third = await client.get_livestreams(channels)
+
+    assert [r.live for r in third] == [True, False, True]
+    assert len(_room_requests(client, "quiet_one")) == 1
+
+
+async def test_chaturbate_failed_direct_check_is_retried_on_the_next_refresh(monkeypatch):
+    server = _Chaturbate(followed_online=[])
+    client = _cb(server, "sessionid=valid", monkeypatch)
+    channel = _room("added_by_url")
+
+    real = client.get_livestream
+    failing = [True]
+
+    async def flaky(ch: Channel) -> Livestream:
+        if failing[0]:
+            return Livestream(channel=ch, live=False, error_message="HTTP 503")
+        return await real(ch)
+
+    monkeypatch.setattr(client, "get_livestream", flaky)
+    assert (await client.get_livestreams([channel]))[0].error_message == "HTTP 503"
+
+    failing[0] = False
+    await client.get_livestreams([channel])
+
+    assert len(_room_requests(client, "added_by_url")) == 1
 
 
 async def test_chaturbate_uptime_keeps_counting_without_the_bulk_api(monkeypatch):

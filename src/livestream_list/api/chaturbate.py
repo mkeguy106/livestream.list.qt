@@ -7,6 +7,8 @@ session cookies are unavailable.
 
 import asyncio
 import logging
+import random
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -38,6 +40,13 @@ BULK_MAX_PAGES = 10
 # Channels with this imported_by came from the account's followed list.
 FOLLOWS_IMPORT_TAG = "chaturbate_follows"
 
+# While signed in, a room the account is not known to follow has to be asked
+# about one request at a time. One that was offline is asked again no later
+# than this many seconds on (each at a random point in the second half of the
+# window, so they do not all come due in the same refresh). Without the delay
+# a list of rooms added by URL cost one request per room on every refresh.
+UNFOLLOWED_RECHECK_SECONDS = 300.0
+
 
 class ChaturbateApiClient(BaseApiClient):
     """Client for Chaturbate API.
@@ -55,6 +64,9 @@ class ChaturbateApiClient(BaseApiClient):
         self._first_seen_live: dict[str, datetime] = {}
         # Rooms that have appeared in the account's followed list this session.
         self._seen_followed: set[str] = set()
+        # When each offline room the account is not known to follow is next
+        # due a direct check (time.monotonic()).
+        self._unfollowed_due: dict[str, float] = {}
 
     @property
     def platform(self) -> StreamPlatform:
@@ -268,6 +280,7 @@ class ChaturbateApiClient(BaseApiClient):
         results: list[Livestream] = []
         live_indices: list[int] = []
         unfollowed_indices: list[int] = []
+        now = time.monotonic()
         for channel in channels:
             cid = channel.channel_id.lower()
             room = online_rooms.get(cid)
@@ -277,19 +290,32 @@ class ChaturbateApiClient(BaseApiClient):
             else:
                 if self._is_known_followed(channel):
                     self._first_seen_live.pop(cid, None)
-                else:
+                elif self._unfollowed_due.get(cid, 0.0) <= now:
                     unfollowed_indices.append(len(results))
                 results.append(Livestream(channel=channel, live=False))
 
         # The list only covers rooms the account follows. A room added by URL
         # that it does not follow is never in it, so absence says nothing about
-        # those: ask for each one directly.
+        # those: ask for each one directly. One that answers "offline" is left
+        # alone for a few minutes; anything else (live, a private show, a
+        # failed request) is asked about again on the next refresh.
         if unfollowed_indices:
             checked = await self._get_livestreams_individual(
                 [results[i].channel for i in unfollowed_indices]
             )
+            now = time.monotonic()
             for idx, livestream in zip(unfollowed_indices, checked):
                 results[idx] = livestream
+                cid = livestream.channel.channel_id.lower()
+                if self._is_plainly_offline(livestream):
+                    self._unfollowed_due[cid] = now + UNFOLLOWED_RECHECK_SECONDS * random.uniform(
+                        0.5, 1.0
+                    )
+                else:
+                    self._unfollowed_due.pop(cid, None)
+        listed = {channel.channel_id.lower() for channel in channels}
+        for cid in [cid for cid in self._unfollowed_due if cid not in listed]:
+            del self._unfollowed_due[cid]
 
         # Check room_status for live channels (small set, fast)
         # to detect private/hidden shows reported as online by bulk API
@@ -358,6 +384,15 @@ class ChaturbateApiClient(BaseApiClient):
         return (
             channel.imported_by == FOLLOWS_IMPORT_TAG
             or channel.channel_id.lower() in self._seen_followed
+        )
+
+    @staticmethod
+    def _is_plainly_offline(livestream: Livestream) -> bool:
+        """Whether a direct check answered, and said the room is simply offline."""
+        return (
+            not livestream.live
+            and not livestream.error_message
+            and livestream.room_status in (None, "offline")
         )
 
     @staticmethod
