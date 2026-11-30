@@ -238,7 +238,6 @@ class AddChannelDialog(QDialog):
 
         # Add button
         self.add_btn = QPushButton("Add Channel")
-        self.add_btn.setDefault(True)
         self.add_btn.clicked.connect(self._on_add)
         manual_layout.addWidget(self.add_btn)
 
@@ -312,11 +311,18 @@ class AddChannelDialog(QDialog):
         close_btn.clicked.connect(self._on_close)
         layout.addWidget(close_btn)
 
+        # Enter adds. Set now that the button is inside the dialog: a button
+        # made the default before that is not the dialog's default.
+        self._update_add_button()
+
         # Update Twitch status
         self._update_twitch_status()
 
         # Auto-paste from clipboard on dialog open
         self._try_paste_clipboard()
+
+        # Typing starts in the field; focus used to open on the tab bar.
+        self.channel_edit.setFocus()
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
         """Handle focus events for auto-paste."""
@@ -361,14 +367,23 @@ class AddChannelDialog(QDialog):
     def _update_add_button(self) -> None:
         """A link that is not a channel page cannot be added; say "Checking..." while busy."""
         blocked = self._link is not None and bool(self._link.problem)
-        self.add_btn.setEnabled(not self._checking and not blocked)
+        usable = not self._checking and not blocked
+        self.add_btn.setEnabled(usable)
         self.add_btn.setText("Checking..." if self._checking else "Add Channel")
+        if usable:
+            # A dialog forgets its default button once that button has been
+            # disabled, and Enter then did nothing after the first add.
+            self.add_btn.setDefault(True)
 
     def _set_checking(self, checking: bool) -> None:
         self._checking = checking
         self.channel_edit.setEnabled(not checking)
         self.platform_combo.setEnabled(not checking)
         self._update_add_button()
+        if not checking:
+            # Disabling the field moved the focus on to the Close button.
+            # Whatever the outcome, the next thing typed belongs in the field.
+            self.channel_edit.setFocus()
 
     def _show_result(self, text: str, tone: str | None) -> None:
         # Channel names and error text come from the network: never as markup.
@@ -419,7 +434,6 @@ class AddChannelDialog(QDialog):
             self._added_count += 1
             self.channel_edit.clear()
             self._show_result(f"Added {name}. You can add another channel or close.", "success")
-            self.channel_edit.setFocus()
             if self.app.main_window:
                 self.app.main_window.refresh_stream_list()
 

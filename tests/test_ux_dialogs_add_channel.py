@@ -16,7 +16,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QTabWidget
 
 from livestream_list.core import urls
@@ -289,6 +290,47 @@ def test_the_button_says_checking_while_the_lookup_runs(dialog: AddChannelDialog
 
     dialog._on_add()  # a second Enter must not start a second lookup
     assert len(FakeWorker.instances) == 1
+
+
+def test_enter_adds_every_time_not_only_the_first(dialog: AddChannelDialog) -> None:
+    # The Add button stopped being the default once a lookup had disabled it,
+    # so the second name typed and entered did nothing.
+    # Active, so focus really moves between widgets as it does on a desktop:
+    # that movement is what made the dialog drop its default button.
+    dialog.activateWindow()
+    assert QTest.qWaitForWindowActive(dialog, 2000)
+    for index, name in enumerate(["one", "two", "three"]):
+        assert dialog.focusWidget() is dialog.channel_edit
+        QTest.keyClicks(dialog.channel_edit, name)
+        QTest.keyClick(dialog.channel_edit, Qt.Key.Key_Return)
+
+        assert len(FakeWorker.instances) == index + 1
+        FakeWorker.instances[index].finish(Channel(name, StreamPlatform.TWITCH, display_name=name))
+        assert dialog.add_btn.isDefault()
+
+    assert dialog.isVisible()
+
+
+@pytest.mark.parametrize("outcome", ["not found", "lookup failed"])
+def test_typing_goes_back_into_the_field_after_a_failed_add(
+    dialog: AddChannelDialog, outcome: str
+) -> None:
+    # Focus was left on Close, so the corrected name went nowhere and Space
+    # closed the dialog.
+    dialog.channel_edit.setFocus()
+    QTest.keyClicks(dialog.channel_edit, "nobody")
+    QTest.keyClick(dialog.channel_edit, Qt.Key.Key_Return)
+    [worker] = FakeWorker.instances
+
+    if outcome == "not found":
+        worker.finish(None)
+    else:
+        worker.fail("timed out")
+
+    # (focusWidget, not hasFocus: an offscreen window is never the active one)
+    assert dialog.focusWidget() is dialog.channel_edit
+    assert dialog.channel_edit.text() == "nobody"
+    assert dialog.add_btn.isDefault()
 
 
 def test_a_successful_add_keeps_the_dialog_open_and_says_what_was_added(
