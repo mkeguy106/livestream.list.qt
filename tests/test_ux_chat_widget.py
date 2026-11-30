@@ -155,6 +155,82 @@ def test_login_banner_comes_back_after_an_error(chat_env: Any) -> None:
     assert _plain(widget._auth_banner.text()).endswith("Log in...")
 
 
+def test_an_error_does_not_stay_in_the_banner_for_good(chat_env: Any) -> None:
+    # A refused message or a failed attempt is about one moment. The error
+    # used to stay until the tab was closed.
+    widget = make_widget()
+    widget.set_connected()
+
+    widget.show_error("Your message was not sent because it is identical to the previous one.")
+    assert _shown(widget._auth_banner)
+    assert widget._banner_error_timer.isActive()
+
+    widget._banner_error_timer.timeout.emit()
+    assert not _shown(widget._auth_banner)
+
+
+def test_login_line_returns_when_an_error_times_out(chat_env: Any) -> None:
+    widget = make_widget(authenticated=False)
+    widget.show_error("Connection failed: timed out")
+
+    widget._banner_error_timer.timeout.emit()
+
+    assert _shown(widget._auth_banner)
+    assert widget._auth_banner.textFormat() == Qt.TextFormat.RichText
+    assert _plain(widget._auth_banner.text()).endswith("Log in...")
+
+
+def test_reconnecting_takes_down_a_connection_error(chat_env: Any) -> None:
+    widget = make_widget()
+    widget.set_connected()
+    widget.set_disconnected()
+    widget.show_error("Connection failed: timed out")
+
+    widget.set_connected()
+
+    assert not _shown(widget._auth_banner)
+    assert not widget._banner_error_timer.isActive()
+
+
+def test_a_message_of_ours_going_out_takes_down_a_send_error(chat_env: Any) -> None:
+    widget = make_widget()
+    widget.set_connected()
+    widget.show_error("Cannot send: chat is not connected.")
+
+    widget.add_messages([make_message("made it", msg_id="mine", user_id="self")])
+
+    assert not _shown(widget._auth_banner)
+
+
+def test_not_connected_notice_stays_until_the_chat_is_back(chat_env: Any) -> None:
+    widget = make_widget()
+    widget.set_connected()
+    widget.set_disconnected()
+    widget._input.setText("hello")
+    widget._on_send()
+
+    assert _shown(widget._auth_banner)
+    assert not widget._banner_error_timer.isActive()  # true until reconnected
+
+    widget.set_connected()
+    assert not _shown(widget._auth_banner)
+
+
+def test_twitch_slow_mode_refusal_starts_the_countdown_not_an_error(chat_env: Any) -> None:
+    widget = make_widget()
+    widget.set_connected()
+
+    widget.show_error(
+        "This room is in slow mode and you are sending messages too quickly. "
+        "You will be able to talk again in 7 seconds."
+    )
+
+    assert not _shown(widget._auth_banner)
+    assert widget._slow_mode_remaining == 7
+    assert not widget._input.isEnabled()
+    widget._restore_input_after_slow_mode()
+
+
 def test_banner_links_take_the_banner_text_color(chat_env: Any) -> None:
     # Qt draws an unstyled link in the desktop's link blue: 2.1:1 on the dark banner.
     widget = make_widget()
@@ -286,11 +362,30 @@ def test_connecting_again_clears_the_status(chat_env: Any) -> None:
     widget.close()
 
 
-def test_first_message_clears_the_status(chat_env: Any) -> None:
+def test_a_late_batch_after_a_drop_does_not_hide_the_status(chat_env: Any) -> None:
+    # The last messages before a drop are delivered a moment after the
+    # "disconnected" that follows them. They used to hide the status and its
+    # Reconnect button while the chat was still down, so sends were refused
+    # with nothing on screen saying why.
     widget = _connected_widget_with_messages()
+    widget.set_disconnected()
     widget.set_reconnecting(12.0)
 
-    widget.add_messages([make_message("back again", msg_id="new")])
+    widget.add_messages([make_message("sent just before the drop", msg_id="late")])
+
+    assert _shown(widget._connection_status)
+    assert _shown(widget._reconnect_button)
+
+    widget.set_connected()
+    assert not _shown(widget._connection_status)
+    widget.close()
+
+
+def test_a_message_while_first_connecting_clears_the_status(chat_env: Any) -> None:
+    widget = make_widget()
+    assert _shown(widget._connection_status)
+
+    widget.add_messages([make_message("history line", msg_id="h1")])
 
     assert not _shown(widget._connection_status)
     widget.close()

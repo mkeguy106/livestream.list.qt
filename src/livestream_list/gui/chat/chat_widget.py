@@ -92,6 +92,10 @@ LOGIN_LINK = "app:log-in"
 # How long a confirmation line ("Blocked ...") stays up.
 NOTICE_DURATION_MS = 10_000
 
+# How long an error stays in the banner above the input. Longer than a
+# notice: it has to be noticed and read, and may say what to do next.
+ERROR_BANNER_DURATION_MS = 20_000
+
 # A wait shorter than this is over before anyone could click "Reconnect now".
 MIN_DELAY_FOR_RECONNECT_BUTTON = 3
 
@@ -569,21 +573,32 @@ class ChatInput(QLineEdit):
                 self._draft = self.text()
             if self._history_index < len(self._message_history) - 1:
                 self._history_index += 1
-                self.replace_text(self._message_history[self._history_index])
+                self._recall(self._message_history[self._history_index])
             return
         if event.key() == Qt.Key.Key_Down:
             if self._history_index > 0:
                 self._history_index -= 1
-                self.replace_text(self._message_history[self._history_index])
+                self._recall(self._message_history[self._history_index])
                 return
             if self._history_index == 0:
                 self._history_index = -1
-                self.replace_text(self._draft)
+                self._recall(self._draft)
                 return
         # Dismiss spell popup on Space (user moved on to next word)
         if event.key() == Qt.Key.Key_Space and self._spell_completer:
             self._spell_completer._dismiss()
         super().keyPressEvent(event)
+
+    def _recall(self, text: str) -> None:
+        """Put a line from the message history (or the draft) into the box.
+
+        Nobody is typing it, so no completer may open for it. A recalled line
+        ending in "@name" or ":emo" opened its popup, which then took the
+        next Up and Down: the history could not be moved past that line.
+        """
+        self.replace_text(text)
+        for completer in self._completers:
+            completer._dismiss()
 
     def replace_text(self, text: str) -> None:
         """Replace the whole text as an edit the user can undo.
@@ -777,7 +792,6 @@ class ChatWidget(QWidget, ChatSearchMixin):
         # Not the same as "never connected": a widget built for a channel
         # that is already connected is not told so.
         self._disconnected = False
-        self._offline_notice_shown = False
         self._reconnect_remaining = 0
         self._reconnect_skippable = False  # the wait is long enough to offer skipping
         self._reconnect_gave_up = False  # the worker has stopped retrying
@@ -1220,6 +1234,10 @@ class ChatWidget(QWidget, ChatSearchMixin):
         )
         self._auth_banner.linkActivated.connect(self._on_auth_banner_link)
         self._auth_banner_shows_error = False
+        self._banner_error_timer = QTimer(self)
+        self._banner_error_timer.setSingleShot(True)
+        self._banner_error_timer.setInterval(ERROR_BANNER_DURATION_MS)
+        self._banner_error_timer.timeout.connect(self._clear_banner_error)
         self._update_auth_banner_styles()
         self._auth_banner.hide()
         layout.addWidget(self._auth_banner)
@@ -1359,14 +1377,20 @@ class ChatWidget(QWidget, ChatSearchMixin):
                 self._slow_mode_exempt = any(
                     badge.name in _SLOW_MODE_EXEMPT_BADGES for badge in msg.user.badges
                 )
+                # A message of ours went out: whatever an earlier error said
+                # about sending no longer describes the chat.
+                self._clear_banner_error()
         # The echo is shown once the connection confirms the send, so it can
         # arrive after the countdown for that send has started. Finding out
         # only now that slow mode does not apply to us, lift the lock.
         if self._slow_mode_exempt and self._slow_mode_timer.isActive():
             self._restore_input_after_slow_mode()
 
-        # A message arriving means the chat is up, whatever the status says
-        if not self._connection_status.isHidden():
+        # A message arriving while we are connecting means the chat is up.
+        # After a drop it does not: the last batch before the drop is
+        # delivered a moment after the "disconnected" that follows it, and
+        # hiding the status then left a dead chat with nothing saying so.
+        if not self._disconnected and not self._connection_status.isHidden():
             self._hide_connection_status()
 
         # Show hype chat banner for paid pinned messages
@@ -1434,7 +1458,8 @@ class ChatWidget(QWidget, ChatSearchMixin):
     def set_connected(self) -> None:
         """Hide the connecting indicator and show the message list."""
         self._disconnected = False
-        self._hide_offline_notice()
+        # "Not connected", "Connection failed: ..." and the like are over
+        self._clear_banner_error()
         self._hide_connection_status()
         self._list_view.show()
 
@@ -1476,15 +1501,10 @@ class ChatWidget(QWidget, ChatSearchMixin):
         """Tell the user their message was held back because chat is offline."""
         self._show_banner_error(
             "Not connected \u2014 your message was not sent. "
-            "It is still in the box; send it again once chat reconnects."
+            "It is still in the box; send it again once chat reconnects.",
+            timed=False,  # true until the chat reconnects, which takes it down
         )
-        self._offline_notice_shown = True
         self._restriction_banner.hide()
-
-    def _hide_offline_notice(self) -> None:
-        if self._offline_notice_shown:
-            self._offline_notice_shown = False
-            self._auth_banner.hide()
 
     def set_reconnecting(self, delay: float) -> None:
         """Show a reconnecting countdown alongside the message list."""
@@ -1545,7 +1565,6 @@ class ChatWidget(QWidget, ChatSearchMixin):
     def set_authenticated(self, state: bool) -> None:
         """Enable or disable the input based on authentication state."""
         self._authenticated = state
-        self._offline_notice_shown = False  # the banner is being reused
         self._input.setEnabled(state)
         self._send_button.setEnabled(state)
         if state:
@@ -1554,6 +1573,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
             else:
                 self._input.setPlaceholderText("Send a message...")
             self._login_banner_message = ""
+            self._clear_banner_error()
             self._auth_banner.hide()
         else:
             if self._is_dm:
@@ -1572,6 +1592,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
         """Show ``message`` in the banner, followed by a "Log in..." link."""
         self._login_banner_message = message
         self._auth_banner_shows_error = False
+        self._banner_error_timer.stop()
         self._auth_banner.setStyleSheet(self._auth_banner_style)
         # The link takes the banner's own text color. Left to the palette it
         # is the desktop's link blue, which is unreadable on a dark banner.
@@ -1582,13 +1603,34 @@ class ChatWidget(QWidget, ChatSearchMixin):
         )
         self._auth_banner.show()
 
-    def _show_banner_error(self, message: str) -> None:
-        """Show an error in the banner. The text can quote the server: never markup."""
-        self._offline_notice_shown = False  # the banner is being reused
+    def _show_banner_error(self, message: str, *, timed: bool = True) -> None:
+        """Show an error in the banner. The text can quote the server: never markup.
+
+        Unless ``timed`` is False the error goes away by itself. Most are
+        about one moment (a message that was refused, an attempt that failed)
+        and used to stay until the tab was closed, covering the "Not logged
+        in" line and its link for as long.
+        """
         self._auth_banner_shows_error = True
         set_plain_text(self._auth_banner, message)
         self._auth_banner.setStyleSheet(self._auth_banner_error_style)
         self._auth_banner.show()
+        if timed:
+            self._banner_error_timer.start()
+        else:
+            self._banner_error_timer.stop()
+
+    def _clear_banner_error(self) -> None:
+        """Take an error out of the banner; the "Not logged in" line returns if it applies."""
+        self._banner_error_timer.stop()
+        if not self._auth_banner_shows_error:
+            return
+        if self._login_banner_message:
+            self._show_login_banner(self._login_banner_message)
+            return
+        self._auth_banner_shows_error = False
+        self._auth_banner.setStyleSheet(self._auth_banner_style)
+        self._auth_banner.hide()
 
     def _on_auth_banner_link(self, href: str) -> None:
         """The banner's only link is "Log in..."; nothing else is followed."""
@@ -1641,10 +1683,11 @@ class ChatWidget(QWidget, ChatSearchMixin):
     def show_error(self, message: str) -> None:
         """Show an error message in the appropriate banner."""
         # Slow mode rejection — start the countdown timer in the input field
-        if "Slow mode" in message and "wait" in message.lower():
+        # (Twitch: "This room is in slow mode ... talk again in 5 seconds.")
+        lowered = message.lower()
+        if "slow mode" in lowered and ("wait" in lowered or "talk again" in lowered):
             self._handle_slow_mode_rejection(message)
             return
-        self._offline_notice_shown = False  # the banner is being reused
         # Error text can quote the server, so it is shown as plain text.
         # For YouTube restriction errors, show the banner with "Open in Browser" button
         if (
@@ -1666,8 +1709,8 @@ class ChatWidget(QWidget, ChatSearchMixin):
         """Handle a slow mode rejection by starting the countdown in the input field."""
         import re as _re
 
-        # Try to extract seconds from the error message (e.g. "wait 15s")
-        m = _re.search(r"(\d+)s", message)
+        # Try to extract seconds from the error message ("wait 15s", "in 5 seconds")
+        m = _re.search(r"(\d+)\s*s(?:ec(?:ond)?s?)?\b", message)
         seconds = int(m.group(1)) if m else (self._room_state.slow if self._room_state else 0)
 
         if seconds > 0:
@@ -1899,6 +1942,7 @@ class ChatWidget(QWidget, ChatSearchMixin):
             self._resize_timer,
             getattr(self, "_reconnect_timer", None),
             self._notice_timer,
+            self._banner_error_timer,
             self._input._check_timer,
             self._input._green_timer,
         ]

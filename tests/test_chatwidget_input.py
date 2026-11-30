@@ -306,6 +306,25 @@ def test_history_still_works_without_a_popup(chat_env: Any) -> None:
     assert inp.text() == "draft"
 
 
+def test_history_moves_past_a_line_that_ends_in_a_mention(chat_env: Any) -> None:
+    # Recalling "lol @Bob" opened the mention popup, which then took the next
+    # Up and Down: the history was stuck on that line until Escape.
+    widget = make_widget()
+    widget.show()
+    widget.add_messages([make_message("x", name="Bob")])
+    inp = widget._input
+    for line in ["first message", "lol @Bob", "third"]:
+        inp.add_to_history(line)
+
+    seen = []
+    for key in [Qt.Key.Key_Up, Qt.Key.Key_Up, Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Down]:
+        QTest.keyClick(inp, key)
+        seen.append(inp.text())
+
+    assert seen == ["third", "lol @Bob", "first message", "lol @Bob", "third"]
+    assert not widget._mention_completer.isVisible()
+
+
 def test_escape_closes_the_popup_before_cancelling_a_reply(chat_env: Any) -> None:
     widget = make_widget()
     widget.show()
