@@ -480,6 +480,9 @@ def test_the_update_check_runs_off_the_gui_thread(
         return {"tag_name": "v0.0.1"}
 
     monkeypatch.setattr(about_module, "fetch_latest_release", fake_fetch)
+    # The real version comes from git tags, and a checkout without them (CI)
+    # reports one older than any release.
+    monkeypatch.setattr(about_module, "__version__", "1.0.0")
 
     about._check_for_updates()
 
