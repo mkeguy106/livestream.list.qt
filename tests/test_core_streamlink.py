@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from livestream_list.core import streamlink as sl
+from livestream_list.core.chaturbate_relay import ChaturbateRelay, RelayError
 from livestream_list.core.models import Channel, LaunchMethod, Livestream, StreamPlatform
 from livestream_list.core.settings import StreamlinkSettings
 from livestream_list.core.streamlink import StreamlinkLauncher, redact_command
@@ -499,3 +500,222 @@ def test_open_in_browser_uses_the_shared_opener(monkeypatch: pytest.MonkeyPatch)
     assert sl.open_chat_in_browser(_stream()) is True
 
     assert opened == ["https://twitch.tv/somechannel", "https://twitch.tv/popout/somechannel/chat"]
+
+
+# --- Chaturbate plays through the app's relay ----------------------------------------------------
+
+RELAY_URL = "http://127.0.0.1:9/s1/master.m3u8"  # the first session a FakeRelay opens
+
+
+class FakeRelay:
+    """Stands in for ChaturbateRelay: no server, no network."""
+
+    def __init__(self, error: str = "") -> None:
+        self.error = error
+        self.opened: list[tuple[str, str, bool]] = []
+        self.closed: list[str] = []
+        self.released: list[str] = []
+
+    def open(self, room: str, owner_key: str, *, owned: bool = True) -> str:
+        if self.error:
+            raise RelayError(self.error)
+        self.opened.append((room, owner_key, owned))
+        return f"http://127.0.0.1:9/s{len(self.opened)}/master.m3u8"
+
+    def release(self, url: str) -> None:
+        self.released.append(url)
+
+    def close(self, url: str) -> None:
+        self.closed.append(url)
+
+
+@pytest.fixture
+def spawned(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Commands the launcher started; each runs a harmless sleeper instead."""
+    seen: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+        seen.append(list(cmd))
+        return real_popen(_script("import time; time.sleep(30)"), **kwargs)
+
+    monkeypatch.setattr(sl.subprocess, "Popen", fake_popen)
+    return seen
+
+
+def _cb_launcher(
+    made: list[StreamlinkLauncher], relay: FakeRelay, **settings: Any
+) -> StreamlinkLauncher:
+    values: dict[str, Any] = {"player": sys.executable, "path": "no-such-streamlink-xyz"}
+    values.update(settings)
+    launcher = StreamlinkLauncher(_settings(**values), chaturbate_relay=relay)  # type: ignore[arg-type]
+    made.append(launcher)
+    return launcher
+
+
+def test_chaturbate_plays_the_relay_url_in_the_player(
+    launchers: list[StreamlinkLauncher], spawned: list[list[str]]
+) -> None:
+    relay = FakeRelay()
+    launcher = _cb_launcher(launchers, relay, player="mpv", player_args="--cache=yes")
+    launcher.preflight = lambda livestream: None  # type: ignore[method-assign]
+    stream = _stream(StreamPlatform.CHATURBATE, "someroom")
+
+    assert launcher.launch(stream) is not None
+
+    assert relay.opened == [("someroom", stream.stream_key, True)]
+    (cmd,) = spawned
+    assert cmd[0] == "mpv"
+    assert "--cache=yes" in cmd
+    assert "--force-media-title=Some One" in cmd
+    assert cmd[-1] == RELAY_URL
+    assert not any("chaturbate.com" in arg for arg in cmd)
+
+
+@pytest.mark.parametrize("method", [LaunchMethod.STREAMLINK, LaunchMethod.YT_DLP])
+def test_chaturbate_uses_the_relay_whatever_the_old_launch_method_says(
+    launchers: list[StreamlinkLauncher], spawned: list[list[str]], method: LaunchMethod
+) -> None:
+    relay = FakeRelay()
+    launcher = _cb_launcher(launchers, relay)
+    launcher.settings.chaturbate_launch_method = method
+
+    assert launcher.launch(_stream(StreamPlatform.CHATURBATE, "someroom")) is not None
+    assert spawned[0][-1] == RELAY_URL
+
+
+def test_chaturbate_needs_only_the_player(launchers: list[StreamlinkLauncher]) -> None:
+    launcher = _cb_launcher(launchers, FakeRelay())  # streamlink is missing
+
+    assert launcher.preflight(_stream(StreamPlatform.CHATURBATE, "someroom")) is None
+    launcher.settings.player = "no-such-player-xyz"
+    problem = launcher.preflight(_stream(StreamPlatform.CHATURBATE, "someroom"))
+    assert problem is not None and "no-such-player-xyz" in problem
+
+
+def test_a_relay_failure_is_the_launch_error_and_starts_nothing(
+    launchers: list[StreamlinkLauncher], spawned: list[list[str]]
+) -> None:
+    launcher = _cb_launcher(launchers, FakeRelay(error="someroom is in a private show."))
+
+    assert launcher.launch(_stream(StreamPlatform.CHATURBATE, "someroom")) is None
+
+    assert launcher.last_error == "someroom is in a private show."
+    assert spawned == []
+
+
+def test_stopping_a_chaturbate_stream_ends_its_relay_session(
+    launchers: list[StreamlinkLauncher], spawned: list[list[str]]
+) -> None:
+    relay = FakeRelay()
+    launcher = _cb_launcher(launchers, relay)
+    stream = _stream(StreamPlatform.CHATURBATE, "someroom")
+    assert launcher.launch(stream) is not None
+
+    assert launcher.stop_stream(stream.stream_key)
+
+    assert relay.closed == [RELAY_URL]
+    assert relay.released == []
+
+
+def test_a_chaturbate_player_that_exits_releases_its_relay_session(
+    launchers: list[StreamlinkLauncher], spawned: list[list[str]]
+) -> None:
+    relay = FakeRelay()
+    launcher = _cb_launcher(launchers, relay)
+    stream = _stream(StreamPlatform.CHATURBATE, "someroom")
+    process = launcher.launch(stream)
+    assert process is not None
+    process.kill()
+    process.wait(5)
+
+    assert launcher.cleanup_dead_processes() == [stream.stream_key]
+    # Released, not closed: the process may have handed the URL to a running player.
+    assert relay.released == [RELAY_URL]
+    assert relay.closed == []
+
+
+def test_a_player_that_cannot_start_ends_its_relay_session(
+    launchers: list[StreamlinkLauncher],
+) -> None:
+    relay = FakeRelay()
+    launcher = _cb_launcher(launchers, relay)
+    launcher.preflight = lambda livestream: None  # type: ignore[method-assign]
+    launcher.settings.player = "/nonexistent/dir/mpv"
+    stream = _stream(StreamPlatform.CHATURBATE, "someroom")
+
+    assert launcher.launch(stream) is None
+
+    assert "/nonexistent/dir/mpv" in launcher.last_error
+    assert relay.closed == [RELAY_URL]
+
+
+def test_noticing_an_exited_chaturbate_player_releases_its_relay_session(
+    launchers: list[StreamlinkLauncher], spawned: list[list[str]]
+) -> None:
+    """is_playing() also forgets exited players; their relay session must go with them."""
+    relay = FakeRelay()
+    launcher = _cb_launcher(launchers, relay)
+    stream = _stream(StreamPlatform.CHATURBATE, "someroom")
+    process = launcher.launch(stream)
+    assert process is not None
+    process.kill()
+    process.wait(5)
+
+    assert not launcher.is_playing(stream.stream_key)
+    assert relay.released == [RELAY_URL]
+
+
+def test_mpv_probes_chaturbate_streams_whatever_its_config_says(
+    launchers: list[StreamlinkLauncher], spawned: list[list[str]]
+) -> None:
+    """mpv's low-latency profile skips stream probing (demuxer-lavf-probe-info=nostreams),
+    which cannot open HLS with separate audio and video, as Chaturbate's is."""
+    launcher = _cb_launcher(launchers, FakeRelay(), player_args="--cache=yes")
+    launcher.settings.player = "mpv"
+    launcher.preflight = lambda livestream: None  # type: ignore[method-assign]
+
+    assert launcher.launch(_stream(StreamPlatform.CHATURBATE, "someroom")) is not None
+
+    (cmd,) = spawned
+    assert "--demuxer-lavf-probe-info=auto" in cmd
+    # Before the user's own arguments, so an explicit choice there still wins.
+    assert cmd.index("--demuxer-lavf-probe-info=auto") < cmd.index("--cache=yes")
+
+
+def test_other_players_get_no_mpv_options(
+    launchers: list[StreamlinkLauncher], spawned: list[list[str]]
+) -> None:
+    launcher = _cb_launcher(launchers, FakeRelay())
+    launcher.settings.player = "vlc"
+    launcher.preflight = lambda livestream: None  # type: ignore[method-assign]
+
+    assert launcher.launch(_stream(StreamPlatform.CHATURBATE, "someroom")) is not None
+
+    assert spawned[0][1:] == [RELAY_URL]  # mpv's options would make another player refuse
+
+
+def test_relaunching_a_chaturbate_stream_ends_only_the_old_session(
+    launchers: list[StreamlinkLauncher], spawned: list[list[str]]
+) -> None:
+    relay = FakeRelay()
+    launcher = _cb_launcher(launchers, relay)
+    stream = _stream(StreamPlatform.CHATURBATE, "someroom")
+    assert launcher.launch(stream) is not None
+
+    assert launcher.launch(stream) is not None
+    second = "http://127.0.0.1:9/s2/master.m3u8"
+    assert spawned[1][-1] == second
+    assert relay.closed == [RELAY_URL]
+
+    launcher.stop_stream(stream.stream_key)
+    assert relay.closed == [RELAY_URL, second]
+
+
+def test_the_relay_exists_from_the_start_but_serves_nothing_until_used() -> None:
+    """Made up front, so auto-play's parallel launches cannot each build one."""
+    launcher = StreamlinkLauncher(_settings())
+
+    assert isinstance(launcher.chaturbate_relay, ChaturbateRelay)
+    assert launcher.chaturbate_relay is launcher.chaturbate_relay
+    assert launcher.chaturbate_relay._server is None

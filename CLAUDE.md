@@ -164,12 +164,30 @@ Related rules: link previews (hover tooltips) must go through `fetch_title()` in
 
 **Refresh**: `StreamMonitor.refresh()` queries every platform concurrently and applies each platform's results as soon as it answers, so a slow platform delays only itself. Each platform has a generous deadline (`platform_deadline()`: 120s, or 0.5s per channel if larger) as a backstop against hangs, and after three operations in a row exhaust their retries, later ones get a single attempt until something succeeds. Because results are applied per platform, the monitor's online callbacks run on the refresh worker's event loop **while other platforms' requests are still in flight**: anything slow there (auto-play's launch, which checks programs and may run yt-dlp) must go to its own thread, or those requests time out.
 
+### Chaturbate Playback Relay (`core/chaturbate_relay.py`)
+
+Since 2026-12-11 Chaturbate's video CDN (`*.live.mmcdn.com`) answers `403` with `x-reason: w3: Forbidden` to **every** request (master playlist, the per-quality playlists the player re-reads every ~2 s, each segment) unless the TLS handshake looks like a browser's and `Referer`/`Origin` name `https://chaturbate.com`. Headers alone do not pass. ffmpeg (inside mpv) cannot do this; yt-dlp's native downloader refuses live HLS and hands it to ffmpeg; streamlink has no Chaturbate plugin. So Chaturbate always plays through the relay, whatever `chaturbate_launch_method` says (that setting is kept only so old settings files load).
+
+- `ChaturbateRelay.open(room, channel_key)` reads `hls_source` from `/api/chatvideocontext/{room}/`, fetches that master playlist **once** (its token is single-use; the per-quality playlists and segments it links to are reusable, from any connection), and returns `http://127.0.0.1:<port>/<session id>/master.m3u8` for the player. All fetches go through `CurlFetcher`: curl_cffi with `impersonate="chrome"`, sessions pooled because they are not thread-safe.
+- Every playlist that passes through is rewritten so its links (bare lines and `URI="..."` attributes) point back at the relay; segments pass through unchanged.
+- Not an open proxy: the server binds 127.0.0.1, session ids are unguessable, and a session only forwards to the CDN host Chaturbate named for it.
+- Sessions are identified by the URL `open()` returned. `StreamlinkLauncher` keeps that URL beside the process in `_relay_urls` (under `_lock`, with `_active_streams`), so ending one stream can never end a newer launch's session. Lifetime:
+  - **Owned** (a launched player still running): never times out, because a paused player stops asking once its cache is full.
+  - `stop_stream` (the user stopped it) or a failed spawn → `close()`: gone at once.
+  - The launched process exits (`cleanup_dead_processes` or `is_playing`, whichever notices first) → `release()`: some players (umpv, Celluloid, single-instance VLC) hand the URL to a running instance and exit at once, so the session stays while it is used and goes after `RELEASED_IDLE_TIMEOUT` (60s) without a request.
+  - The hover preview opens sessions with `owned=False` (key `preview:<stream key>`): nothing tells the relay when a preview ends. Its relay URLs are not put in the preview's URL cache.
+- The relay is created in `StreamlinkLauncher.__init__` (its server starts on the first `open()`) and exposed as `launcher.chaturbate_relay` for the preview; creating it lazily let parallel auto-play launches build two.
+- For mpv the launcher adds `--demuxer-lavf-probe-info=auto` before the user's player arguments (see the pitfall below) and `--force-media-title`; other players get only the URL, since unknown options make them refuse to start.
+- curl_cffi sessions are pooled with `use_thread_local_curl=False`: the default gives each thread its own curl handle, and the relay serves each player connection on its own thread, so every one opened a new CDN connection.
+- `tests/test_core_chaturbate_relay.py` runs the relay against a fake CDN; nothing there touches the network.
+
 ### Flatpak Support
 
 The app runs both natively and in Flatpak. Key patterns:
 - `IS_FLATPAK` constant in `core/platform.py` checks for `/.flatpak-info` or `FLATPAK_ID` env var
 - `flatpak-spawn --host` wraps commands to run on host (browser launch, streamlink)
 - Flatpak builds are the primary distribution method via GitHub releases
+- The Chaturbate relay listens on 127.0.0.1 inside the sandbox and the player runs on the host; that works because `--share=network` shares the host's network namespace, loopback included. Removing that permission breaks Chaturbate playback
 
 ### Window Position Persistence (`gui/kwin_placement.py`)
 
@@ -279,6 +297,7 @@ Core architecture files (most other files follow patterns established in these):
 | `gui/chat/youtube_web_chat.py` | YouTube embedded QWebEngineView chat, shared profile, cookie tracker |
 | `gui/chat/chaturbate_web_chat.py` | Chaturbate embedded QWebEngineView chat, DOM isolation, shared profile, cookie tracker |
 | `api/chaturbate.py` | Chaturbate API client (bulk + individual endpoints) |
+| `core/chaturbate_relay.py` | Local HTTP relay that fetches Chaturbate's video with a browser-like TLS client for the player |
 | `gui/chat/chat_window.py` | Chat QMainWindow, tab management, pop-out windows |
 | `gui/chat/message_delegate.py` | Custom delegate for rendering chat messages (paint + hit-testing) |
 | `gui/chat/emote_picker.py` | Searchable emote grid popup with animation/viewport culling |
@@ -347,7 +366,7 @@ Platform detection is centralized in `core/platform.py` (`IS_WINDOWS`, `IS_LINUX
 | `gui/youtube_login.py` | Windows browser cookie paths (`%LOCALAPPDATA%`, `%APPDATA%`) |
 | `gui/dialogs/preferences/general_tab.py` | Hides "notify-send" notification backend option |
 
-**Distribution**: PyInstaller `--onedir` build, wrapped by Inno Setup `.exe` installer. Bundles `yt-dlp.exe`. Users install streamlink and mpv separately.
+**Distribution**: PyInstaller `--onedir` build, wrapped by Inno Setup `.exe` installer. Bundles `yt-dlp.exe`. Users install streamlink and mpv separately. The spec collects curl_cffi's compiled libcurl with `collect_delvewheel_libs_directory("curl_cffi")`: the wheel is delvewheel-repaired, so the DLL sits in `curl_cffi.libs/` beside the package where `collect_dynamic_libs()` does not look, and it is loaded through cffi, which PyInstaller cannot follow from the imports. The release workflow fails the Windows build if `libcurl-impersonate*.dll` is missing from `dist`.
 
 ## Interface Text and Dialogs
 
@@ -407,6 +426,9 @@ The chat window opens Preferences on the Accounts tab by position (`PREFERENCES_
 | Qt `linkActivated` not firing for `<a>` after `<br>` | `ClickableTitleLabel` uses `QTextDocument.documentLayout().anchorAt()` in `mouseReleaseEvent` as fallback — Qt's rich text engine doesn't reliably emit `linkActivated` for links after line breaks or inside styled `<span>` tags |
 | `webbrowser.open()` blocks main thread | Python's `webbrowser` module calls `subprocess.wait(5)` internally, blocking for ~4.5s. Always go through `open_url()` in `core/urls.py`, which runs it on a daemon thread and refuses anything that is not http(s). Tests that reach a link click or "open in browser" path must stub `webbrowser.open` and `core.urls._open`: a test run against unfixed code once opened real tabs on the developer's desktop. |
 | Unknown platform in channels.json | `_load_channels` in `monitor.py` skips channels with unknown `StreamPlatform` values (e.g., from experimental branches) with a warning instead of crashing |
+| Chaturbate streams do not play; yt-dlp and mpv get `403` with `x-reason: w3: Forbidden` | Since 2026-12-11 the CDN refuses non-browser TLS on every request. Chaturbate plays through `core/chaturbate_relay.py` (curl_cffi impersonating Chrome). Do not route Chaturbate back to yt-dlp or streamlink until both can pass this; upstream: yt-dlp issue #18231. |
+| Chaturbate opens in mpv, then exits at once ("Errors when loading file") | mpv's `low-latency` profile sets `demuxer-lavf-probe-info=nostreams`, which cannot open HLS with separate audio and video renditions, as Chaturbate's is. The relay launch passes `--demuxer-lavf-probe-info=auto` for mpv, ahead of the user's player arguments. |
+| `ImportError: libstdc++.so.6` importing curl_cffi on NixOS | Same as PySide6: run tests and scripts under `steam-run`. |
 | Chaturbate private room shows as live | Bulk API returns private rooms as "online". Individual API `room_status` field detects private/hidden/group shows. Live Chaturbate channels are verified via concurrent individual API checks during refresh. Stream delegate shows dimmed color + tooltip for non-public rooms. |
 | Stale single-instance socket after crash | `SingleInstanceGuard.start_listening()` calls `QLocalServer.removeServer()` and retries once if `listen()` fails. The socket is `livestream-list-qt` inside `XDG_RUNTIME_DIR` (the shared `app/<id>` folder in Flatpak), user-only; Windows keeps the bare name because it is a named pipe there. A live instance is never pushed off its socket: `removeServer()` only follows a failed connect. |
 | Taskbar icon ignores the runtime theme | Setting `setDesktopFileName()` makes the desktop environment resolve the taskbar/launcher icon from the `.desktop` file's `Icon=` key, which points at the static `data/*.svg`. The theme-derived `create_app_icon()` only reaches the tray and the window icon. A static file cannot follow the theme, so `data/app.livestreamlist.LivestreamListQt.svg` is deliberately neutral charcoal rather than a saturated brand colour. Regenerate `data/icon.ico` from the SVG whenever it changes, or Windows drifts out of sync. |

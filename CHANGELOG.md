@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Chaturbate streams play again. Since 2026-12-11 Chaturbate's video servers refuse every client that does not look like a browser, which broke yt-dlp and mpv. The app now fetches the stream itself through a local relay and passes it to the player; the Chaturbate launch-method choice is gone from Preferences
+- mpv's `low-latency` profile no longer stops Chaturbate streams from opening
+
 ## [0.29.0] - 2026-02-08
 
 ### Added

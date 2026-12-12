@@ -35,6 +35,7 @@ dependencies = [
     "keyring>=24.3.0",
     "appdirs>=1.4.4",
     "yt-dlp>=2024.0.0",  # YouTube stream detection (Unlicense)
+    "curl_cffi>=0.14",  # Chaturbate playback relay: a browser-like TLS client (MIT)
     "pytchat>=0.5.5",  # YouTube live chat
     "hunspell>=0.5.5; sys_platform == 'linux'",  # Spellcheck (requires libhunspell-dev, Linux only)
     "pyspellchecker>=0.8.0",  # Spellcheck fallback (pure Python, cross-platform)

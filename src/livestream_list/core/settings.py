@@ -100,6 +100,8 @@ class StreamlinkSettings:
     twitch_launch_method: LaunchMethod = LaunchMethod.STREAMLINK
     youtube_launch_method: LaunchMethod = LaunchMethod.YT_DLP
     kick_launch_method: LaunchMethod = LaunchMethod.STREAMLINK
+    # No longer read: Chaturbate always plays through core/chaturbate_relay.py.
+    # Kept so settings files and exports that carry it still load and round-trip.
     chaturbate_launch_method: LaunchMethod = LaunchMethod.YT_DLP
 
     # Pass Twitch OAuth token to streamlink for Turbo/subscriber ad-free viewing

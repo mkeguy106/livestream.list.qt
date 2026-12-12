@@ -23,6 +23,8 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import QApplication, QLabel, QStackedWidget, QVBoxLayout, QWidget
 
+from ...core.chaturbate_relay import RelayError
+from ...core.models import StreamPlatform
 from ...core.platform import SUBPROCESS_NO_WINDOW, host_command
 from ..safe_text import set_plain_text
 
@@ -58,6 +60,11 @@ class PreviewUrlResolver:
     ``on_done(request_id, channel_key, url)`` is called from the worker thread
     with ``url`` empty on failure; pass a Qt signal's ``emit`` to get back to
     the GUI thread.
+
+    With ``open_relay`` the URL comes from it instead of the tools: Chaturbate
+    refuses both, so its previews go through the app's relay. It blocks on a
+    request or two and cannot be interrupted; a cancelled resolver just never
+    reports, and the session it opened ends by itself once nothing uses it.
     """
 
     def __init__(
@@ -67,8 +74,10 @@ class PreviewUrlResolver:
         twitch_token: str | None = None,
         request_id: int = 0,
         on_done: Callable[[int, str, str], None] | None = None,
+        open_relay: Callable[[], str] | None = None,
     ) -> None:
         self._channel_key = channel_key
+        self._open_relay = open_relay
         self._stream_url = stream_url
         self._twitch_token = twitch_token
         self._request_id = request_id
@@ -93,14 +102,28 @@ class PreviewUrlResolver:
         return self._thread.is_alive()
 
     def _run(self) -> None:
-        """Try streamlink --stream-url first, then yt-dlp -g."""
-        url = self._try_streamlink() or self._try_ytdlp()
+        """Ask the relay, or try streamlink --stream-url first, then yt-dlp -g."""
+        if self._open_relay is not None:
+            url = self._try_relay(self._open_relay)
+        else:
+            url = self._try_streamlink() or self._try_ytdlp()
         if self._cancelled.is_set() or self._on_done is None:
             return
         try:
             self._on_done(self._request_id, self._channel_key, url or "")
         except RuntimeError:
             pass  # The controller was destroyed while we were resolving
+
+    def _try_relay(self, open_relay: Callable[[], str]) -> str | None:
+        if self._cancelled.is_set():
+            return None
+        try:
+            return open_relay()
+        except RelayError as e:
+            logger.debug("No preview through the relay: %s", e)
+        except Exception:
+            logger.warning("Preview relay failed", exc_info=True)
+        return None
 
     def _try_streamlink(self) -> str | None:
         args = ["streamlink", "--stream-url"]
@@ -488,6 +511,16 @@ class VideoPreviewController(QWidget):
         if self._settings.streamlink.twitch_turbo and livestream.channel.platform.value == "twitch":
             twitch_token = self._settings.twitch.browser_auth_token or None
 
+        open_relay: Callable[[], str] | None = None
+        if livestream.channel.platform == StreamPlatform.CHATURBATE:
+            relay = self._launcher.chaturbate_relay
+            room = livestream.channel.channel_id
+
+            def open_relay() -> str:
+                # Unowned: nothing tells the relay when a preview ends, so the
+                # session ends by itself once the preview stops asking for video.
+                return relay.open(room, f"preview:{key}", owned=False)
+
         self._request_id += 1
         self._resolver = PreviewUrlResolver(
             key,
@@ -495,6 +528,7 @@ class VideoPreviewController(QWidget):
             twitch_token=twitch_token,
             request_id=self._request_id,
             on_done=self._resolution_done.emit,
+            open_relay=open_relay,
         )
         self._resolver.start()
 
@@ -517,7 +551,9 @@ class VideoPreviewController(QWidget):
 
     def _on_url_resolved(self, key: str, url: str) -> None:
         """URL resolved — start playback if still relevant."""
-        self._url_cache[key] = (url, time.monotonic())
+        # A relay URL is not cached: its session may have ended by next time.
+        if not key.startswith(f"{StreamPlatform.CHATURBATE.value}:"):
+            self._url_cache[key] = (url, time.monotonic())
 
         if key != self._current_key or not self._popup or not self._popup.isVisible():
             return

@@ -490,20 +490,32 @@ def test_recording_problem_is_decided_the_way_the_launcher_decides(tmp_path: Any
 def test_recording_note_names_the_platforms_it_skips(prefs: PreferencesDialog) -> None:
     tab = prefs.playback_tab
 
-    # The defaults launch YouTube and Chaturbate with yt-dlp.
+    # The defaults launch YouTube with yt-dlp; Chaturbate always goes through the relay.
     assert tab.record_scope_label.text() == (
-        "Only applies to platforms launched with Streamlink. YouTube and Chaturbate "
-        "are set to yt-dlp below and will not be recorded."
+        "Only applies to platforms launched with Streamlink. YouTube is set to yt-dlp "
+        "below and will not be recorded. Chaturbate streams are never recorded."
     )
 
-    for combo in (tab.youtube_launch_combo, tab.chaturbate_launch_combo):
-        combo.setCurrentIndex(combo.findData("streamlink"))
-    assert tab.record_scope_label.text() == "Only applies to platforms launched with Streamlink."
+    tab.youtube_launch_combo.setCurrentIndex(tab.youtube_launch_combo.findData("streamlink"))
+    assert tab.record_scope_label.text() == (
+        "Only applies to platforms launched with Streamlink. Chaturbate streams are never recorded."
+    )
+
+
+def test_chaturbate_has_no_launch_method_to_choose(prefs: PreferencesDialog) -> None:
+    """Streamlink and yt-dlp both fail on Chaturbate; offering them would be a trap."""
+    tab = prefs.playback_tab
+
+    assert not hasattr(tab, "chaturbate_launch_combo")
+    assert "Chaturbate:" in _label_texts(tab)
+    notes = [label.text() for label in tab.findChildren(QLabel)]
+    assert any("Chaturbate" in text and "refuse" in text for text in notes)
 
 
 def test_recording_scope_note_wording() -> None:
     assert recording_scope_note(["Kick"]).endswith(
-        "Kick is set to yt-dlp below and will not be recorded."
+        "Kick is set to yt-dlp below and will not be recorded. "
+        "Chaturbate streams are never recorded."
     )
     assert "Twitch, YouTube and Kick are set" in recording_scope_note(["Twitch", "YouTube", "Kick"])
 

@@ -77,7 +77,8 @@ def recording_scope_note(ytdlp_platforms: list[str]) -> str:
             names = ", ".join(ytdlp_platforms[:-1]) + " and " + names
         verb = "is" if len(ytdlp_platforms) == 1 else "are"
         note += f" {names} {verb} set to yt-dlp below and will not be recorded."
-    return note
+    # Chaturbate plays through the app's relay, which does not record.
+    return note + " Chaturbate streams are never recorded."
 
 
 class PlaybackTab(QScrollArea):
@@ -274,17 +275,14 @@ class PlaybackTab(QScrollArea):
         self.kick_launch_combo.currentIndexChanged.connect(self._on_launch_method_changed)
         launch_layout.addRow("Kick:", self.kick_launch_combo)
 
-        # Chaturbate launch method
-        self.chaturbate_launch_combo = QComboBox()
-        self.chaturbate_launch_combo.addItem("Streamlink", "streamlink")
-        self.chaturbate_launch_combo.addItem("yt-dlp (via player)", "yt-dlp")
-        current_chaturbate = self.app.settings.streamlink.chaturbate_launch_method.value
-        for i in range(self.chaturbate_launch_combo.count()):
-            if self.chaturbate_launch_combo.itemData(i) == current_chaturbate:
-                self.chaturbate_launch_combo.setCurrentIndex(i)
-                break
-        self.chaturbate_launch_combo.currentIndexChanged.connect(self._on_launch_method_changed)
-        launch_layout.addRow("Chaturbate:", self.chaturbate_launch_combo)
+        # Chaturbate has no choice to make: see core/chaturbate_relay.py
+        launch_layout.addRow("Chaturbate:", QLabel("Player, through the app"))
+        launch_layout.addRow(
+            note_label(
+                "Chaturbate's video servers refuse Streamlink and yt-dlp, so the app "
+                "fetches the stream itself and passes it to the player."
+            )
+        )
 
         layout.addWidget(launch_group)
 
@@ -333,7 +331,6 @@ class PlaybackTab(QScrollArea):
             ("Twitch", self.twitch_launch_combo),
             ("YouTube", self.youtube_launch_combo),
             ("Kick", self.kick_launch_combo),
-            ("Chaturbate", self.chaturbate_launch_combo),
         )
         return [name for name, combo in combos if combo.currentData() == "yt-dlp"]
 
@@ -420,9 +417,6 @@ class PlaybackTab(QScrollArea):
         self.app.settings.streamlink.kick_launch_method = LaunchMethod(
             self.kick_launch_combo.currentData()
         )
-        self.app.settings.streamlink.chaturbate_launch_method = LaunchMethod(
-            self.chaturbate_launch_combo.currentData()
-        )
         self.app.save_settings()
         # Which platforms recording skips depends on these.
         self._update_dependents()
@@ -457,7 +451,6 @@ class PlaybackTab(QScrollArea):
             (self.twitch_launch_combo, defaults.twitch_launch_method.value),
             (self.youtube_launch_combo, defaults.youtube_launch_method.value),
             (self.kick_launch_combo, defaults.kick_launch_method.value),
-            (self.chaturbate_launch_combo, defaults.chaturbate_launch_method.value),
         ):
             for i in range(combo.count()):
                 if combo.itemData(i) == value:

@@ -160,6 +160,19 @@ jobs:
       - name: Build with PyInstaller
         run: pyinstaller livestream-list-qt.spec --noconfirm
 
+      # Chaturbate playback needs curl_cffi's compiled libcurl. It is loaded
+      # through cffi, so a build that missed it only fails when someone plays
+      # a Chaturbate stream; fail here instead.
+      - name: Check curl_cffi's library was bundled
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Path dist -Recurse -Filter "libcurl-impersonate*.dll"
+          if (-not $dll) {
+            Write-Error "libcurl-impersonate*.dll is missing from dist: Chaturbate playback would fail"
+            exit 1
+          }
+          Write-Host "Bundled: $($dll.FullName)"
+
       - name: Build installer with Inno Setup
         shell: cmd
         run: |
