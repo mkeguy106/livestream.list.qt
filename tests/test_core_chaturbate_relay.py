@@ -11,7 +11,9 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from livestream_list.core import chaturbate_relay as cr
 from livestream_list.core.chaturbate_relay import (
+    RELEASED_IDLE_TIMEOUT,
     ChaturbateRelay,
     FetchResult,
     RelayError,
@@ -90,6 +92,14 @@ def _relay(made: list[ChaturbateRelay], cdn: FakeCdn) -> ChaturbateRelay:
     relay = ChaturbateRelay(fetch=cdn)
     made.append(relay)
     return relay
+
+
+def _advance_clock(
+    monkeypatch: pytest.MonkeyPatch, *, seconds: float = 0, hours: float = 0
+) -> None:
+    """Move the relay's idea of now forward."""
+    now = cr._now() + seconds + hours * 3600
+    monkeypatch.setattr(cr, "_now", lambda: now)
 
 
 def _get(url: str) -> tuple[int, bytes]:
@@ -192,6 +202,8 @@ def test_playlists_and_segments_come_through_the_relay(relays: list[ChaturbateRe
 def test_the_relay_only_ever_asks_the_edge_host_chaturbate_named(
     relays: list[ChaturbateRelay],
 ) -> None:
+    """Guards the upstream URL construction: urljoin(edge, path) would let
+    "//evil.example/x" leave the edge host; plain concatenation cannot."""
     cdn = FakeCdn()
     relay = _relay(relays, cdn)
     url = relay.open("someroom", "chaturbate:someroom")
@@ -206,10 +218,12 @@ def test_the_relay_only_ever_asks_the_edge_host_chaturbate_named(
 
 
 def test_upstream_refusals_reach_the_player_as_errors(relays: list[ChaturbateRelay]) -> None:
-    relay = _relay(relays, FakeCdn())
+    cdn = FakeCdn()
+    relay = _relay(relays, cdn)
     base = relay.open("someroom", "chaturbate:someroom").rsplit("/", 1)[0]
 
-    assert _get(f"{base}/v1/nothing-here.m4s")[0] == 404
+    assert _get(f"{base}/v1/nothing-here.m4s") == (404, b"not found")  # the CDN's own answer
+    assert f"{EDGE}/v1/nothing-here.m4s" in cdn.requested
 
 
 def test_a_fetch_that_raises_becomes_a_bad_gateway(relays: list[ChaturbateRelay]) -> None:
@@ -240,9 +254,81 @@ def test_closing_a_stream_ends_its_session(relays: list[ChaturbateRelay]) -> Non
     relay = _relay(relays, FakeCdn())
     url = relay.open("someroom", "chaturbate:someroom")
 
-    relay.close("chaturbate:someroom")
+    relay.close(url)
 
     assert _get(url)[0] == 404
+
+
+def test_closing_one_session_leaves_the_others(relays: list[ChaturbateRelay]) -> None:
+    cdn = FakeCdn()
+    relay = _relay(relays, cdn)
+    first = relay.open("someroom", "chaturbate:someroom")
+    cdn.master_used = False
+    other = relay.open("someroom", "preview:chaturbate:someroom")
+
+    relay.close(first)
+
+    assert _get(other)[0] == 200
+
+
+def test_an_owned_session_outlives_any_pause(
+    relays: list[ChaturbateRelay], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A paused player stops asking once its cache is full; its stream must survive."""
+    relay = _relay(relays, FakeCdn())
+    url = relay.open("someroom", "chaturbate:someroom")
+
+    _advance_clock(monkeypatch, hours=3)
+
+    assert _get(url)[0] == 200
+
+
+def test_a_released_session_stays_while_it_is_used(
+    relays: list[ChaturbateRelay], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Some players hand the URL to a running instance and exit at once."""
+    relay = _relay(relays, FakeCdn())
+    url = relay.open("someroom", "chaturbate:someroom")
+    relay.release(url)
+
+    for _ in range(5):
+        _advance_clock(monkeypatch, seconds=RELEASED_IDLE_TIMEOUT / 2)
+        assert _get(url)[0] == 200
+
+
+def test_a_released_session_goes_once_nothing_asks_for_it(
+    relays: list[ChaturbateRelay], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    relay = _relay(relays, FakeCdn())
+    url = relay.open("someroom", "chaturbate:someroom")
+    relay.release(url)
+
+    _advance_clock(monkeypatch, seconds=RELEASED_IDLE_TIMEOUT + 1)
+
+    assert _get(url)[0] == 404
+
+
+def test_an_unowned_session_goes_once_nothing_asks_for_it(
+    relays: list[ChaturbateRelay], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Previews open sessions nobody owns; they end when the preview stops asking."""
+    relay = _relay(relays, FakeCdn())
+    url = relay.open("someroom", "preview:chaturbate:someroom", owned=False)
+    assert _get(url)[0] == 200
+
+    _advance_clock(monkeypatch, seconds=RELEASED_IDLE_TIMEOUT + 1)
+
+    assert _get(url)[0] == 404
+
+
+def test_releasing_or_closing_an_unknown_url_does_nothing(relays: list[ChaturbateRelay]) -> None:
+    relay = _relay(relays, FakeCdn())
+    url = relay.open("someroom", "chaturbate:someroom")
+
+    relay.release("http://127.0.0.1:1/nope/master.m3u8")
+    relay.close("not a url")
+
+    assert _get(url)[0] == 200
 
 
 def test_reopening_a_channel_replaces_its_old_session(relays: list[ChaturbateRelay]) -> None:
@@ -284,7 +370,7 @@ def test_a_refused_master_playlist_is_explained(relays: list[ChaturbateRelay]) -
     assert "403" in str(err.value)
 
 
-@pytest.mark.parametrize("room", ["../etc", "a/b", "", "room?x=1", "spaces here"])
+@pytest.mark.parametrize("room", ["../etc", "a/b", "", "room?x=1", "spaces here", "room\n"])
 def test_room_names_that_are_not_usernames_are_refused(
     relays: list[ChaturbateRelay], room: str
 ) -> None:
@@ -311,8 +397,9 @@ def test_the_default_fetcher_looks_like_chrome_from_chaturbate(
         content = b"ok"
 
     class FakeSession:
-        def __init__(self, impersonate: str) -> None:
+        def __init__(self, impersonate: str, use_thread_local_curl: bool = True) -> None:
             seen["impersonate"] = impersonate
+            seen["thread_local"] = use_thread_local_curl
 
         def get(self, url: str, headers: dict[str, str], timeout: float) -> FakeResponse:
             seen["headers"] = headers
@@ -323,6 +410,7 @@ def test_the_default_fetcher_looks_like_chrome_from_chaturbate(
 
     assert result == FetchResult(200, "text/plain", b"ok")
     assert seen["impersonate"] == "chrome"
+    assert seen["thread_local"] is False  # one CDN connection per pooled session
     headers = seen["headers"]
     assert isinstance(headers, dict)
     assert headers["Referer"] == "https://chaturbate.com/"

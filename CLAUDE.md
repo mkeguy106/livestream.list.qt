@@ -171,8 +171,14 @@ Since 2026-12-11 Chaturbate's video CDN (`*.live.mmcdn.com`) answers `403` with 
 - `ChaturbateRelay.open(room, channel_key)` reads `hls_source` from `/api/chatvideocontext/{room}/`, fetches that master playlist **once** (its token is single-use; the per-quality playlists and segments it links to are reusable, from any connection), and returns `http://127.0.0.1:<port>/<session id>/master.m3u8` for the player. All fetches go through `CurlFetcher`: curl_cffi with `impersonate="chrome"`, sessions pooled because they are not thread-safe.
 - Every playlist that passes through is rewritten so its links (bare lines and `URI="..."` attributes) point back at the relay; segments pass through unchanged.
 - Not an open proxy: the server binds 127.0.0.1, session ids are unguessable, and a session only forwards to the CDN host Chaturbate named for it.
-- Session lifetime follows the player: `StreamlinkLauncher` closes it in `stop_stream`, `cleanup_dead_processes` and `is_playing` (all three can be first to notice an exit), and on a failed spawn. Sessions no player has used for 10 minutes are dropped as a backstop.
-- For mpv the launcher adds `--demuxer-lavf-probe-info=auto` before the user's player arguments (see the pitfall below).
+- Sessions are identified by the URL `open()` returned. `StreamlinkLauncher` keeps that URL beside the process in `_relay_urls` (under `_lock`, with `_active_streams`), so ending one stream can never end a newer launch's session. Lifetime:
+  - **Owned** (a launched player still running): never times out, because a paused player stops asking once its cache is full.
+  - `stop_stream` (the user stopped it) or a failed spawn → `close()`: gone at once.
+  - The launched process exits (`cleanup_dead_processes` or `is_playing`, whichever notices first) → `release()`: some players (umpv, Celluloid, single-instance VLC) hand the URL to a running instance and exit at once, so the session stays while it is used and goes after `RELEASED_IDLE_TIMEOUT` (60s) without a request.
+  - The hover preview opens sessions with `owned=False` (key `preview:<stream key>`): nothing tells the relay when a preview ends. Its relay URLs are not put in the preview's URL cache.
+- The relay is created in `StreamlinkLauncher.__init__` (its server starts on the first `open()`) and exposed as `launcher.chaturbate_relay` for the preview; creating it lazily let parallel auto-play launches build two.
+- For mpv the launcher adds `--demuxer-lavf-probe-info=auto` before the user's player arguments (see the pitfall below) and `--force-media-title`; other players get only the URL, since unknown options make them refuse to start.
+- curl_cffi sessions are pooled with `use_thread_local_curl=False`: the default gives each thread its own curl handle, and the relay serves each player connection on its own thread, so every one opened a new CDN connection.
 - `tests/test_core_chaturbate_relay.py` runs the relay against a fake CDN; nothing there touches the network.
 
 ### Flatpak Support
@@ -360,7 +366,7 @@ Platform detection is centralized in `core/platform.py` (`IS_WINDOWS`, `IS_LINUX
 | `gui/youtube_login.py` | Windows browser cookie paths (`%LOCALAPPDATA%`, `%APPDATA%`) |
 | `gui/dialogs/preferences/general_tab.py` | Hides "notify-send" notification backend option |
 
-**Distribution**: PyInstaller `--onedir` build, wrapped by Inno Setup `.exe` installer. Bundles `yt-dlp.exe`. Users install streamlink and mpv separately. The spec collects curl_cffi's compiled libcurl (`collect_dynamic_libs("curl_cffi")`): it is loaded through cffi, which PyInstaller cannot follow from the imports.
+**Distribution**: PyInstaller `--onedir` build, wrapped by Inno Setup `.exe` installer. Bundles `yt-dlp.exe`. Users install streamlink and mpv separately. The spec collects curl_cffi's compiled libcurl with `collect_delvewheel_libs_directory("curl_cffi")`: the wheel is delvewheel-repaired, so the DLL sits in `curl_cffi.libs/` beside the package where `collect_dynamic_libs()` does not look, and it is loaded through cffi, which PyInstaller cannot follow from the imports. The release workflow fails the Windows build if `libcurl-impersonate*.dll` is missing from `dist`.
 
 ## Interface Text and Dialogs
 

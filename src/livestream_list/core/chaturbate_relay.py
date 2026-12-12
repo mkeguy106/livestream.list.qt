@@ -44,9 +44,10 @@ BROWSER_HEADERS = {
     "Origin": "https://chaturbate.com",
 }
 FETCH_TIMEOUT = 15.0
-# A player re-reads its playlist every ~2 s; a session nothing asked for in this
-# long belongs to a player that is gone, even if nobody told us.
-IDLE_TIMEOUT = 600.0
+# How long a session nobody owns survives without a request. A playing player
+# asks every ~2 s. Owned sessions (a player the app launched and still sees
+# running) never time out: a paused player stops asking once its cache is full.
+RELEASED_IDLE_TIMEOUT = 60.0
 
 _ROOM_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _URI_ATTR_RE = re.compile(r'URI="([^"]*)"')
@@ -74,6 +75,10 @@ class FetchResult(NamedTuple):
 Fetcher = Callable[[str], FetchResult]
 
 
+def _now() -> float:
+    return time.monotonic()
+
+
 def _new_browser_session() -> Any:
     try:
         from curl_cffi import requests as curl_requests
@@ -82,15 +87,18 @@ def _new_browser_session() -> Any:
             "Playing Chaturbate needs the curl_cffi package, which is not installed "
             f"({e}). Reinstall Livestream List, or run: pip install curl_cffi"
         ) from e
-    return curl_requests.Session(impersonate=IMPERSONATE)
+    # One curl handle per session, not per thread: the pool already hands each
+    # session to one thread at a time, and per-thread handles would open a new
+    # CDN connection for every player connection.
+    return curl_requests.Session(impersonate=IMPERSONATE, use_thread_local_curl=False)
 
 
 class CurlFetcher:
     """GETs a URL the way Chrome on chaturbate.com would. Thread-safe.
 
-    curl_cffi sessions are not shared between threads, so idle ones wait in a
-    pool and each request borrows one; a session keeps its connection open,
-    which saves a TLS handshake per segment.
+    A curl_cffi session is used by one thread at a time, so idle ones wait in
+    a pool and each request borrows one; a session keeps its connection to the
+    CDN open, which saves a TLS handshake per segment.
     """
 
     def __init__(self) -> None:
@@ -157,6 +165,11 @@ def rewrite_playlist(text: str, playlist_url: str, prefix: str) -> str:
     return "".join(lines)
 
 
+def _sid_of(url: str) -> str:
+    """The session id in a URL ``open()`` returned."""
+    return urlsplit(url).path.lstrip("/").partition("/")[0]
+
+
 def _is_playlist(url: str, content_type: str, body: bytes) -> bool:
     return (
         "mpegurl" in content_type.lower()
@@ -168,11 +181,13 @@ def _is_playlist(url: str, content_type: str, body: bytes) -> bool:
 @dataclass
 class _Session:
     sid: str
-    channel_key: str
+    owner_key: str
     room: str
     edge_origin: str
     master: bytes
-    last_used: float = field(default_factory=time.monotonic)
+    # True while a player the app launched is known to be running.
+    owned: bool = True
+    last_used: float = field(default_factory=_now)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -220,14 +235,16 @@ class ChaturbateRelay:
 
     # --- streams ---------------------------------------------------------------------------
 
-    def open(self, room: str, channel_key: str) -> str:
+    def open(self, room: str, owner_key: str, *, owned: bool = True) -> str:
         """Start relaying ``room``; return the URL to give the player.
 
         Blocks for one or two requests to Chaturbate, so call it off the GUI
-        thread. A stream already open for ``channel_key`` is replaced.
+        thread. A session already open for ``owner_key`` is replaced. An owned
+        session lasts until ``release()`` or ``close()``; an unowned one (a
+        preview) ends once nothing has asked for it in ``RELEASED_IDLE_TIMEOUT``.
         Raises ``RelayError`` with a message for the user.
         """
-        if not _ROOM_RE.match(room):
+        if not _ROOM_RE.fullmatch(room):
             raise RelayError(f'"{room}" is not a Chaturbate username.')
 
         master_url = self._playlist_url(room)
@@ -244,21 +261,34 @@ class ChaturbateRelay:
 
         sid = secrets.token_urlsafe(16)
         master = rewrite_playlist(result.body.decode("utf-8", "replace"), master_url, f"/{sid}")
-        session = _Session(sid, channel_key, room, _origin(master_url), master.encode())
+        session = _Session(sid, owner_key, room, _origin(master_url), master.encode(), owned)
         with self._lock:
             self._drop_idle()
-            for old in [s for s in self._sessions.values() if s.channel_key == channel_key]:
+            for old in [s for s in self._sessions.values() if s.owner_key == owner_key]:
                 del self._sessions[old.sid]
             self._sessions[sid] = session
         port = self._ensure_server()
         logger.info("Relaying Chaturbate stream for %s", room)
         return f"http://127.0.0.1:{port}/{sid}/master.m3u8"
 
-    def close(self, channel_key: str) -> None:
-        """Stop relaying the stream opened for ``channel_key``, if any."""
+    def release(self, url: str) -> None:
+        """The launched process behind ``url`` has exited.
+
+        That is not always the player: some players hand the URL to an
+        instance already running and exit at once. So the session stays for
+        as long as something keeps asking for it, and goes once nothing has
+        for ``RELEASED_IDLE_TIMEOUT``.
+        """
         with self._lock:
-            for old in [s for s in self._sessions.values() if s.channel_key == channel_key]:
-                del self._sessions[old.sid]
+            session = self._sessions.get(_sid_of(url))
+            if session is not None:
+                session.owned = False
+                session.last_used = _now()
+
+    def close(self, url: str) -> None:
+        """Stop relaying the session behind ``url`` now (the user stopped the stream)."""
+        with self._lock:
+            self._sessions.pop(_sid_of(url), None)
 
     def shutdown(self) -> None:
         """End every session and stop the server."""
@@ -309,10 +339,14 @@ class ChaturbateRelay:
             return int(self._server.server_address[1])
 
     def _drop_idle(self) -> None:
-        """Forget sessions no player has used for a long time. Caller holds the lock."""
-        now = time.monotonic()
-        for stale in [s for s in self._sessions.values() if now - s.last_used > IDLE_TIMEOUT]:
-            logger.info("Dropping idle Chaturbate relay session for %s", stale.room)
+        """Forget unowned sessions nothing has asked for lately. Caller holds the lock."""
+        now = _now()
+        for stale in [
+            s
+            for s in self._sessions.values()
+            if not s.owned and now - s.last_used > RELEASED_IDLE_TIMEOUT
+        ]:
+            logger.info("Chaturbate relay session for %s ended (no longer used)", stale.room)
             del self._sessions[stale.sid]
 
     def _serve(self, path: str) -> FetchResult:
@@ -322,7 +356,7 @@ class ChaturbateRelay:
             self._drop_idle()
             session = self._sessions.get(sid)
             if session is not None:
-                session.last_used = time.monotonic()
+                session.last_used = _now()
         if session is None:
             return FetchResult(404, "text/plain", b"no such stream")
         if rest == "master.m3u8":

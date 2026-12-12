@@ -35,11 +35,13 @@ if os.path.isfile(ytdlp_exe):
     datas.append((ytdlp_exe, "."))
 
 # curl_cffi (Chaturbate playback relay) loads a compiled libcurl-impersonate
-# through cffi at import time; PyInstaller cannot see that from the imports.
-from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
+# through cffi at import time. Its Windows wheel is delvewheel-repaired: the DLL
+# sits in curl_cffi.libs/ beside the package, where collect_dynamic_libs()
+# does not look.
+from PyInstaller.utils.hooks import collect_data_files, collect_delvewheel_libs_directory
 
-binaries = collect_dynamic_libs("curl_cffi")
 datas += collect_data_files("curl_cffi")
+datas, binaries = collect_delvewheel_libs_directory("curl_cffi", datas=datas, binaries=[])
 
 a = Analysis(
     [os.path.join(SRC_DIR, "main.py")],

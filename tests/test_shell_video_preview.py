@@ -212,3 +212,101 @@ def test_loading_label_shows_the_channel_name_literally(qapp):
 
     assert popup._loading_label.textFormat() == Qt.TextFormat.PlainText
     assert popup._loading_label.text() == "Loading <b>bold</b>..."
+
+
+# --- Chaturbate previews go through the app's relay -----------------------------------------------
+
+RELAY_URL = "http://127.0.0.1:9/p1/master.m3u8"
+
+
+def _no_tools(monkeypatch) -> None:
+    """Fail the test if the resolver runs streamlink or yt-dlp."""
+
+    def refuse(args: list[str]) -> list[str]:
+        pytest.fail(f"ran {args[0]}; Chaturbate refuses it")
+
+    monkeypatch.setattr(video_preview, "host_command", refuse)
+
+
+def test_resolver_uses_the_relay_instead_of_the_tools(qapp, monkeypatch):
+    _no_tools(monkeypatch)
+    results = []
+    resolver = video_preview.PreviewUrlResolver(
+        "chaturbate:room",
+        "https://chaturbate.com/room",
+        request_id=3,
+        on_done=lambda *a: results.append(a),
+        open_relay=lambda: RELAY_URL,
+    )
+
+    resolver.start()
+    _pump_until(lambda: results)
+
+    assert results == [(3, "chaturbate:room", RELAY_URL)]
+
+
+def test_a_relay_that_cannot_open_is_a_failed_preview(qapp, monkeypatch):
+    from livestream_list.core.chaturbate_relay import RelayError
+
+    _no_tools(monkeypatch)
+    results = []
+
+    def refuse() -> str:
+        raise RelayError("room is in a private show.")
+
+    resolver = video_preview.PreviewUrlResolver(
+        "chaturbate:room",
+        "https://chaturbate.com/room",
+        request_id=1,
+        on_done=lambda *a: results.append(a),
+        open_relay=refuse,
+    )
+
+    resolver.start()
+    _pump_until(lambda: results)
+
+    assert results == [(1, "chaturbate:room", "")]
+
+
+class _RecordingRelay:
+    def __init__(self) -> None:
+        self.opened: list[tuple[str, str, bool]] = []
+
+    def open(self, room: str, owner_key: str, *, owned: bool = True) -> str:
+        self.opened.append((room, owner_key, owned))
+        return RELAY_URL
+
+
+def test_a_chaturbate_preview_opens_a_session_nobody_owns(qapp, monkeypatch):
+    """Nothing tells the relay when a preview ends; an unowned session ends by itself."""
+    _no_tools(monkeypatch)
+    relay = _RecordingRelay()
+    settings = Settings()
+    settings.streamlink.preview_on_hover = True
+    launcher = SimpleNamespace(is_playing=lambda key: False, chaturbate_relay=relay)
+    owner = QWidget()
+    controller = video_preview.VideoPreviewController(settings, launcher, owner, parent=owner)
+    resolved = []
+    monkeypatch.setattr(controller, "_on_url_resolved", lambda key, url: resolved.append(url))
+    room = Livestream(
+        channel=Channel(channel_id="room", platform=StreamPlatform.CHATURBATE), live=True
+    )
+
+    controller._start_resolver(room.stream_key, room)
+    _pump_until(lambda: resolved)
+
+    assert relay.opened == [("room", f"preview:{room.stream_key}", False)]
+    assert resolved == [RELAY_URL]
+    controller.cleanup()
+
+
+def test_relay_urls_are_not_cached(qapp):
+    """A cached relay URL could point at a session that has since ended."""
+    controller, _owner = _controller(qapp)
+    controller._current_key = None
+
+    controller._on_url_resolved("chaturbate:room", RELAY_URL)
+    controller._on_url_resolved("kick:chan", "https://cdn.example/a.m3u8")
+
+    assert "chaturbate:room" not in controller._url_cache
+    assert "kick:chan" in controller._url_cache
