@@ -34,10 +34,17 @@ ytdlp_exe = os.path.join(SPEC_DIR, "yt-dlp.exe")
 if os.path.isfile(ytdlp_exe):
     datas.append((ytdlp_exe, "."))
 
+# curl_cffi (Chaturbate playback relay) loads a compiled libcurl-impersonate
+# through cffi at import time; PyInstaller cannot see that from the imports.
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
+
+binaries = collect_dynamic_libs("curl_cffi")
+datas += collect_data_files("curl_cffi")
+
 a = Analysis(
     [os.path.join(SRC_DIR, "main.py")],
     pathex=[os.path.join(SPEC_DIR, "src")],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=[
         "keyring.backends.Windows",
@@ -48,6 +55,9 @@ a = Analysis(
         "pydantic_settings",
         "pytchat",
         "aiohttp",
+        "curl_cffi",
+        "curl_cffi.requests",
+        "_cffi_backend",
         "spellchecker",
         "PySide6.QtWebEngineWidgets",
         "PySide6.QtWebEngineCore",

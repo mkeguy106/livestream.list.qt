@@ -15,6 +15,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import IO, Any
 
+from .chaturbate_relay import ChaturbateRelay, RelayError
 from .models import LaunchMethod, Livestream, StreamPlatform, StreamQuality
 from .platform import IS_FLATPAK, IS_WINDOWS, SUBPROCESS_NO_WINDOW, host_command
 from .settings import StreamlinkSettings
@@ -209,9 +210,13 @@ class StreamlinkLauncher:
         self,
         settings: StreamlinkSettings,
         twitch_auth_token: Callable[[], str] | None = None,
+        chaturbate_relay: ChaturbateRelay | None = None,
     ) -> None:
         self.settings = settings
         self._twitch_auth_token = twitch_auth_token
+        # Chaturbate streams play through this (see core/chaturbate_relay.py).
+        # Made on first use: most sessions never play Chaturbate.
+        self._relay = chaturbate_relay
         # Why the most recent launch() returned None, in words a user can act
         # on. Empty when the last launch started a process.
         self.last_error: str = ""
@@ -253,11 +258,12 @@ class StreamlinkLauncher:
                 return False
             process, _ = self._active_streams[channel_key]
             # Check if process is still running
-            if process.poll() is not None:
-                # Process has exited, clean up
-                del self._active_streams[channel_key]
-                return False
-            return True
+            if process.poll() is None:
+                return True
+            # Process has exited, clean up
+            del self._active_streams[channel_key]
+        self._close_relay(channel_key)
+        return False
 
     def get_playing_streams(self) -> list[str]:
         """Get list of channel keys that are currently playing."""
@@ -279,6 +285,7 @@ class StreamlinkLauncher:
 
         # Fire callbacks outside of lock to avoid deadlocks
         for key in stopped:
+            self._close_relay(key)
             for callback in self._on_stream_stopped:
                 try:
                     callback(key)
@@ -304,6 +311,7 @@ class StreamlinkLauncher:
             except Exception as e:
                 logger.error(f"Failed to stop stream: {e}")
                 return False
+        self._close_relay(channel_key)
 
         # Fire callbacks outside of lock to avoid deadlocks
         for callback in self._on_stream_stopped:
@@ -336,7 +344,7 @@ class StreamlinkLauncher:
         it makes at most one short host call, and remembers what it found.
         """
         method = self._get_launch_method(livestream.channel.platform)
-        if method == LaunchMethod.YT_DLP:
+        if self._uses_relay(livestream) or method == LaunchMethod.YT_DLP:
             needed = [("The video player", self.settings.player or "mpv")]
         else:
             needed = [("Streamlink", self.settings.path or "streamlink")]
@@ -490,6 +498,41 @@ class StreamlinkLauncher:
         return cmd
 
     @staticmethod
+    def _uses_relay(livestream: Livestream) -> bool:
+        """Whether this stream plays through the app's relay instead of streamlink or yt-dlp.
+
+        Chaturbate's video servers refuse every client that does not look like
+        a browser, which rules out both; streamlink has no Chaturbate plugin anyway.
+        """
+        return livestream.channel.platform == StreamPlatform.CHATURBATE
+
+    def _build_relay_command(self, livestream: Livestream, channel_key: str) -> list[str]:
+        """Open a relay session and build the player command for it.
+
+        Blocks on one or two requests to Chaturbate. Raises RelayError.
+        """
+        if self._relay is None:
+            self._relay = ChaturbateRelay()
+        url = self._relay.open(livestream.channel.channel_id, channel_key)
+        player = self.settings.player or "mpv"
+        cmd = [player]
+        if os.path.basename(player).lower().startswith("mpv"):
+            # mpv's popular low-latency profile skips stream probing, which
+            # cannot open Chaturbate's HLS (separate audio and video). Before
+            # the user's own arguments, so an explicit choice there wins.
+            cmd.append("--demuxer-lavf-probe-info=auto")
+        if self.settings.player_args:
+            cmd.extend(_validate_additional_args(self.settings.player_args))
+        name = livestream.channel.display_name or livestream.channel.channel_id
+        cmd.append(f"--force-media-title={name}")
+        cmd.append(url)
+        return cmd
+
+    def _close_relay(self, channel_key: str) -> None:
+        if self._relay is not None:
+            self._relay.close(channel_key)
+
+    @staticmethod
     def _drain(stream: IO[bytes]) -> str:
         """Read a process's output until it closes; return the start of it as text.
 
@@ -640,8 +683,17 @@ class StreamlinkLauncher:
         # Get the launch method for this platform
         launch_method = self._get_launch_method(livestream.channel.platform)
 
+        uses_relay = self._uses_relay(livestream)
+        runs_streamlink = not uses_relay and launch_method == LaunchMethod.STREAMLINK
         token_sent = False
-        if launch_method == LaunchMethod.YT_DLP:
+        if uses_relay:
+            try:
+                cmd = host_command(self._build_relay_command(livestream, channel_key))
+            except RelayError as e:
+                self._fail(str(e))
+                return None
+            logger.info(f"Launching via Chaturbate relay: {redact_command(cmd)}")
+        elif launch_method == LaunchMethod.YT_DLP:
             cmd = host_command(self._build_ytdlp_command(livestream))
             logger.info(f"Launching via yt-dlp: {redact_command(cmd)}")
         else:
@@ -657,7 +709,7 @@ class StreamlinkLauncher:
             if self.settings.show_console:
                 stdout_target = subprocess.PIPE
                 stderr_target = subprocess.STDOUT
-            elif launch_method == LaunchMethod.STREAMLINK:
+            elif runs_streamlink:
                 stdout_target = subprocess.PIPE
                 stderr_target = subprocess.STDOUT
                 watch_output = True
@@ -678,6 +730,8 @@ class StreamlinkLauncher:
                 **popen_kwargs,
             )
         except Exception as e:
+            if uses_relay:
+                self._close_relay(channel_key)
             program = cmd[2] if cmd[:2] == ["flatpak-spawn", "--host"] and len(cmd) > 2 else cmd[0]
             self._fail(f'Could not start "{program}": {e}')
             return None
@@ -690,7 +744,7 @@ class StreamlinkLauncher:
         # Watch streamlink launches for the failures we can explain. With the
         # console window on there is only something to watch for if a Twitch
         # token went along.
-        if launch_method == LaunchMethod.STREAMLINK and (watch_output or token_sent):
+        if runs_streamlink and (watch_output or token_sent):
             threading.Thread(
                 target=self._watch_streamlink,
                 args=(process, livestream, token_sent, watch_output),

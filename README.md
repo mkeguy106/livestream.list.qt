@@ -164,6 +164,7 @@ This is a Qt port of [livestream.list.linux](https://github.com/mkeguy106/livest
 - PySide6 (Qt6)
 - hunspell + hunspell-en-us dictionary (spellcheck)
 - yt-dlp (bundled in Flatpak, for YouTube stream detection)
+- curl_cffi (installed with the app; Chaturbate playback)
 - Streamlink (optional, for launching streams)
 - mpv (optional, default player)
 
@@ -282,6 +283,7 @@ Configure in Preferences > Playback:
 - **Record Streams**: Save streams to disk while watching (`.ts` format, configurable directory)
 - **Player**: `mpv` (default), `vlc`, or any video player
 - **Player Args**: e.g., `--fullscreen --volume=80`
+- **Chaturbate**: always played by the player through the app. Chaturbate's video servers refuse Streamlink and yt-dlp, so the app fetches the stream itself (as a browser would) and passes it to the player over a local connection. Chaturbate streams are not recorded.
 
 ## Uninstall
 
